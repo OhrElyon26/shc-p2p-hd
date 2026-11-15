@@ -1,4 +1,4 @@
-﻿// SHC-P2P dplayx.dll ???????? DirectPlay 4A proxy for Stronghold Crusader HD.
+// SHC-P2P dplayx.dll ???????? DirectPlay 4A proxy for Stronghold Crusader HD.
 //
 // Design goals (see PROJECT.md ????4/????5):
 //   * 32-bit PE32, static CRT, loads side-by-side with the game, no registry.
@@ -926,11 +926,19 @@ void FillCaps(DpObject* o, LPDPCAPS c) {
 HRESULT STDMETHODCALLTYPE GetCaps(DpObject* o, LPDPCAPS caps, DWORD flags) {
     EnsurePoll(o);
     if (!caps) {
-        if ((uintptr_t)flags > 0x10000) *(DWORD*)(uintptr_t)flags = sizeof(DPCAPS);
+        // C2: the game passes a stack address in dwFlags; always write the
+        // required size (40) through it, SEH-guarded so a bad pointer can
+        // never take the game down.
+        __try { *(DWORD*)(uintptr_t)flags = sizeof(DPCAPS); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { /* ignore a bad size pointer */ }
         return DPERR_BUFFERTOOSMALL;
     }
-    FillCaps(o, caps);
-    return S_OK;
+    __try {
+        FillCaps(o, caps);
+        return S_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return DPERR_BUFFERTOOSMALL;
+    }
 }
 
 HRESULT STDMETHODCALLTYPE GetGroupData(DpObject*, DPID, LPVOID, LPDWORD size, DWORD) {
@@ -982,11 +990,18 @@ HRESULT STDMETHODCALLTYPE GetPlayerCaps(DpObject* o, DPID, LPDPCAPS caps, DWORD 
     if (!caps) {
         // Constraint C2: the game passes a stack address in dwFlags and expects
         // the required size (40) written through it plus BUFFERTOOSMALL.
-        if ((uintptr_t)flags > 0x10000) *(DWORD*)(uintptr_t)flags = sizeof(DPCAPS);
+        // Always write it, SEH-guarded - the >0x10000 heuristic could skip the
+        // write and leave the game to GlobalAlloc(0) / crash at 0x4875ed.
+        __try { *(DWORD*)(uintptr_t)flags = sizeof(DPCAPS); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { /* ignore a bad size pointer */ }
         return DPERR_BUFFERTOOSMALL;
     }
-    FillCaps(o, caps);
-    return S_OK;
+    __try {
+        FillCaps(o, caps);
+        return S_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return DPERR_BUFFERTOOSMALL;
+    }
 }
 
 HRESULT STDMETHODCALLTYPE GetPlayerData(DpObject*, DPID, LPVOID, LPDWORD size, DWORD) {
@@ -1452,6 +1467,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     }
     return TRUE;
 }
+
 
 
 
