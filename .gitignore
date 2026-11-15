@@ -1,4 +1,4 @@
-# Rust build artifacts
+﻿# Rust build artifacts
 /target
 **/target/
 
@@ -24,3 +24,10 @@ identity.key.corrupt-*
 Thumbs.db
 .idea/
 .vscode/
+dist/it-host.err
+dist/it-host.out
+
+
+dist/e2e-host/
+dist/e2e-join/
+dist/it-host/
