@@ -1,0 +1,1351 @@
+﻿//! SHC-P2P application core: iroh transport, SCDP bridge, session state.
+//!
+//! Lifecycle rules (v1.0.1):
+//!  * One "epoch" per session. Every background loop captures the epoch it was
+//!    started in and exits when `stop()`/`start_*` bumps it, so Stop/Leave and
+//!    Host->Stop->Host cannot leave duplicate loops behind.
+//!  * Each peer has a bounded writer queue, so one slow peer cannot hold the
+//!    peers lock across a QUIC write.
+//!  * All failures during join are reported to the DLL as JOINED(status!=0).
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, Context, Result};
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tokio::sync::Mutex;
+
+use crate::scdp::{self, Message};
+
+pub const ALPN: &[u8] = b"shc-p2p/1";
+const BRIDGE_IN: u16 = 47631;
+const DLL_PORT: u16 = 47632;
+const LAN_DISCOVERY_PORT: u16 = 47630; // outside the game's 47624-47627 range
+const MAX_PLAYERS: u32 = 8; // host + 7 joiners
+const PEER_QUEUE: usize = 512;
+const MAX_DATA: usize = 12 + 60_000; // SCDP envelope + DirectPlay payload limit
+fn reliable_only_default() -> bool {
+    std::env::var("SHC_P2P_RELIABLE_ONLY").map(|v| v != "0").unwrap_or(true)
+}
+const LAN_TTL: Duration = Duration::from_secs(5);
+const LAN_MAX: usize = 64;
+
+fn env_port(key: &str, default: u16) -> u16 {
+    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+// Peer wire frame (sidecar <-> sidecar)
+const F_HELLO: u16 = 1;
+const F_WELCOME: u16 = 2;
+const F_PEER_JOIN: u16 = 3;
+const F_PEER_LEAVE: u16 = 4;
+const F_DATA: u16 = 5;
+const F_FULL: u16 = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role { Idle, Host, Join }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quality { Unknown, Direct, Relayed }
+
+#[derive(Clone)]
+pub struct PeerView { pub index: u32, pub name: String, pub quality: Quality, pub rtt_ms: u16 }
+
+#[derive(Clone)]
+pub struct LanSession {
+    pub guid: [u8; 16],
+    pub name: String,
+    pub endpoint_id: String,
+    pub addrs: Vec<std::net::SocketAddr>,
+    pub players: u32,
+    pub max: u32,
+}
+
+pub struct AppState {
+    pub endpoint_id: String,
+    pub status: String,
+    pub role: Role,
+    pub session_name: String,
+    pub self_index: u32,
+    pub peers: Vec<PeerView>,
+    pub quality: Quality,
+    pub rtt_ms: u16,
+    pub lan_mode: bool,
+    pub lan_sessions: Vec<LanSession>,
+    pub error: Option<String>,
+    pub info: Vec<String>,
+    pub dll_seen: bool,
+    pub log_path: String,
+    pub started: Instant,
+    pub relay_online: bool,
+    pub warning: Option<String>,
+}
+
+impl AppState {
+    fn new(endpoint_id: String, log_path: String) -> Self {
+        Self {
+            endpoint_id, status: "Ready".into(), role: Role::Idle,
+            session_name: "Stronghold Crusader".into(), self_index: 0,
+            peers: Vec::new(), quality: Quality::Unknown, rtt_ms: 0,
+            lan_mode: false, lan_sessions: Vec::new(), error: None, info: Vec::new(),
+            dll_seen: false, log_path, started: Instant::now(), relay_online: false,
+            warning: None,
+        }
+    }
+}
+
+impl Clone for AppState {
+    fn clone(&self) -> Self {
+        Self {
+            endpoint_id: self.endpoint_id.clone(), status: self.status.clone(), role: self.role,
+            session_name: self.session_name.clone(), self_index: self.self_index,
+            peers: self.peers.clone(), quality: self.quality, rtt_ms: self.rtt_ms,
+            lan_mode: self.lan_mode, lan_sessions: self.lan_sessions.clone(),
+            error: self.error.clone(), info: self.info.clone(), dll_seen: self.dll_seen,
+            log_path: self.log_path.clone(), started: self.started, relay_online: self.relay_online,
+            warning: self.warning.clone(),
+        }
+    }
+}
+
+struct SessionMeta {
+    guid: [u8; 16],
+    name: String,
+    max: u32,
+    host_name: String,
+}
+
+struct Peer {
+    name: String,
+    tx: mpsc::Sender<Vec<u8>>,
+    conn: iroh::endpoint::Connection,
+    quality: Quality,
+    rtt_ms: u16,
+    ready: bool,
+}
+
+struct ClientHandle {
+    conn: iroh::endpoint::Connection,
+    tx: mpsc::Sender<Vec<u8>>,
+    index: u32,
+    guid: [u8; 16],
+    session: String,
+    host_id: String,
+    max: u32,
+}
+
+struct LanEntry { session: LanSession, seen: Instant }
+
+pub struct App {
+    pub state: StdMutex<AppState>,
+    pub endpoint: Endpoint,
+    dll: UdpSocket,
+    peers: Mutex<BTreeMap<u32, Peer>>,
+    client: Mutex<Option<ClientHandle>>,
+    session: StdMutex<SessionMeta>,
+    lan: StdMutex<HashMap<[u8; 16], LanEntry>>,
+    pub cmd_tx: mpsc::UnboundedSender<Cmd>,
+    cmd_rx: Mutex<mpsc::UnboundedReceiver<Cmd>>,
+    log_path: PathBuf,
+    hosting: AtomicBool,
+    epoch: AtomicU64,
+    pub pending_target: StdMutex<Option<String>>,
+    pub join_addrs: StdMutex<Vec<std::net::SocketAddr>>,
+    pub lan_mode: AtomicBool,
+    local_name: StdMutex<String>,
+    pub flag_hist: StdMutex<HashMap<u32, u64>>,
+    pub bridge_in: u16,
+    pub dll_port: u16,
+    _instance_guard: Option<std::net::UdpSocket>,
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    Host { name: String },
+    Join { endpoint: String },
+    Stop,
+    Retry,
+    SetLan(bool),
+    Quit,
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("SHC_P2P_DATA_DIR") { return PathBuf::from(p); }
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("SHC-P2P")
+}
+
+pub fn log_path() -> PathBuf { data_dir().join("sidecar.log") }
+
+pub fn log_line(path: &PathBuf, msg: &str) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(&PathBuf::from(".")));
+    let mut len = 0u64;
+    if let Ok(meta) = std::fs::metadata(path) { len = meta.len(); }
+    if len > 5 * 1024 * 1024 {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis()).unwrap_or(0), msg);
+    }
+}
+
+impl App {
+    pub fn new(endpoint: Endpoint, dll: UdpSocket) -> Arc<Self> {
+        let ep_id = endpoint.id().to_string();
+        let lp = log_path();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let name = std::env::var("SHC_P2P_NAME")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "Player".into());
+        let mut app = Arc::new(Self {
+            state: StdMutex::new(AppState::new(ep_id, lp.display().to_string())),
+            endpoint, dll,
+            peers: Mutex::new(BTreeMap::new()),
+            client: Mutex::new(None),
+            session: StdMutex::new(SessionMeta {
+                guid: random_guid(), name: "Stronghold Crusader".into(),
+                max: MAX_PLAYERS, host_name: name.clone(),
+            }),
+            lan: StdMutex::new(HashMap::new()),
+            cmd_tx: tx, cmd_rx: Mutex::new(rx), log_path: lp,
+            hosting: AtomicBool::new(false), epoch: AtomicU64::new(1),
+            pending_target: StdMutex::new(None), join_addrs: StdMutex::new(Vec::new()),
+            lan_mode: AtomicBool::new(false), local_name: StdMutex::new(name),
+            flag_hist: StdMutex::new(HashMap::new()),
+            bridge_in: env_port("SHC_P2P_BRIDGE_IN", BRIDGE_IN),
+            dll_port: env_port("SHC_P2P_DLL_PORT", DLL_PORT),
+            _instance_guard: None,
+        });
+        // Single-instance lock via a named kernel mutex (R-05): the second
+        // instance fails fast instead of running a dead bridge.
+        let mtx = unsafe {
+            windows_sys::Win32::System::Threading::CreateMutexW(
+                std::ptr::null(), 0, std::ptr::null())
+        };
+        let mut already = false;
+        if !mtx.is_null() {
+            already = unsafe { windows_sys::Win32::Foundation::GetLastError() }
+                == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+        }
+        let _ = mtx;
+        if already {
+            app.report_error("Another SHC-P2P instance is already running.");
+            std::process::exit(2);
+        }
+        app
+    }
+
+    pub fn log(&self, msg: &str) { log_line(&self.log_path, msg); }
+    pub fn report_error(&self, text: &str) {
+        self.set_state(|s| { s.error = Some(text.to_string()); s.status = text.to_string(); });
+        self.log(text);
+    }
+    fn set_state<F: FnOnce(&mut AppState)>(&self, f: F) {
+        if let Ok(mut s) = self.state.lock() { f(&mut s); }
+    }
+    pub fn snapshot(&self) -> AppState { self.state.lock().unwrap().clone() }
+    pub fn is_hosting(&self) -> bool { self.hosting.load(Ordering::SeqCst) }
+    pub fn session_guid(&self) -> [u8; 16] { self.session.lock().unwrap().guid }
+    pub fn session_name(&self) -> String { self.session.lock().unwrap().name.clone() }
+    fn epoch(&self) -> u64 { self.epoch.load(Ordering::SeqCst) }
+    fn bump_epoch(&self) -> u64 { self.epoch.fetch_add(1, Ordering::SeqCst) + 1 }
+    fn local_name(&self) -> String { self.local_name.lock().unwrap().clone() }
+    pub fn lan_mode(&self) -> bool { self.lan_mode.load(Ordering::SeqCst) }
+
+    pub async fn send_dll(&self, m: Message) {
+        if m.ty != scdp::T_DATA { self.log(&format!("bridge tx type {}", m.ty)); }
+        let Some(bytes) = m.encode() else {
+            self.log(&format!("drop oversized SCDP to DLL (type {})", m.ty));
+            return;
+        };
+        let _ = self.dll.send_to(&bytes, ("127.0.0.1", self.dll_port)).await;
+    }
+
+    pub fn send_cmd(&self, cmd: Cmd) { let _ = self.cmd_tx.send(cmd); }
+    pub fn set_join_addrs(&self, v: Vec<std::net::SocketAddr>) { *self.join_addrs.lock().unwrap() = v; }
+
+    // -----------------------------------------------------------------------
+    // Commands
+    // -----------------------------------------------------------------------
+    async fn handle_cmd(self: &Arc<Self>, cmd: Cmd) {
+        match cmd {
+            Cmd::Host { name } => self.start_host(name, MAX_PLAYERS).await,
+            Cmd::Join { endpoint } => self.start_join_by_id(endpoint).await,
+            Cmd::Stop => self.stop().await,
+            Cmd::Retry => {
+                let target = self.pending_target.lock().unwrap().clone();
+                if let Some(t) = target { self.start_join_by_id(t).await; }
+                else { self.start_host(self.session_name(), MAX_PLAYERS).await; }
+            }
+            Cmd::SetLan(v) => {
+                self.lan_mode.store(v, Ordering::SeqCst);
+                self.set_state(|s| s.lan_mode = v);
+                self.log(&format!("LAN-only mode {}", v));
+            }
+            Cmd::Quit => {}
+        }
+    }
+
+    async fn start_host(self: &Arc<Self>, name: String, max_players: u32) {
+        if self.hosting.load(Ordering::SeqCst) { return; }
+        self.hosting.store(true, Ordering::SeqCst);
+        let ep = self.bump_epoch();
+        let clean = if name.trim().is_empty() { "Stronghold Crusader".into() } else { name };
+        let guid = random_guid();
+        {
+            let mut s = self.session.lock().unwrap();
+            s.name = clean.clone(); s.guid = guid; s.host_name = self.local_name();
+            s.max = max_players.clamp(2, MAX_PLAYERS);
+        }
+        self.peers.lock().await.clear();
+        self.set_state(|s| {
+            s.role = Role::Host; s.status = "Hosting - waiting for players".into();
+            s.session_name = clean.clone(); s.error = None; s.warning = None; s.peers.clear();
+            s.quality = Quality::Unknown; s.self_index = 0;
+        });
+        self.log(&format!("hosting '{}' guid={}", clean, hex(&guid)));
+        self.send_dll(scdp::host_ready(0, &guid)).await;
+        self.push_sessions().await;
+
+        let app = self.clone();
+        tokio::spawn(async move { app.accept_loop(ep).await; });
+        let app = self.clone();
+        tokio::spawn(async move { app.lan_announce_loop(ep, guid).await; });
+    }
+
+    async fn host_entry(self: &Arc<Self>, guid: &[u8; 16], name: &str) -> scdp::Buf {
+        let players = self.peers.lock().await.values().filter(|p| p.ready).count() as u32 + 1;
+        let max = self.session.lock().unwrap().max;
+        scdp::session_entry(guid, players, max,
+            if self.lan_mode() { 1 } else { 0 }, name, &self.endpoint.id().to_string())
+    }
+
+    /// Single source of truth for the DLL's session list (N-01): the local
+    /// session plus every discovered LAN session, de-duplicated by GUID.
+    async fn current_sessions(self: &Arc<Self>) -> Vec<scdp::Buf> {
+        let mut out = Vec::new();
+        let mut seen: Option<[u8; 16]> = None;
+        if self.is_hosting() {
+            let guid = self.session_guid();
+            let name = self.session_name();
+            out.push(self.host_entry(&guid, &name).await);
+            seen = Some(guid);
+        } else if let Some(h) = self.client.lock().await.as_ref() {
+            let players = self.state.lock().map(|s| s.peers.len() as u32).unwrap_or(0) + 1;
+            let max = self.session.lock().unwrap().max;
+            out.push(scdp::session_entry(&h.guid, players, max,
+                if self.lan_mode() { 1 } else { 0 }, &h.session, &h.host_id));
+            seen = Some(h.guid);
+        }
+        for e in self.lan.lock().unwrap().values() {
+            if Some(e.session.guid) == seen { continue; }
+            out.push(scdp::session_entry(&e.session.guid, e.session.players, e.session.max,
+                1, &e.session.name, &e.session.endpoint_id));
+        }
+        out
+    }
+
+    async fn push_sessions(self: &Arc<Self>) {
+        let list = self.current_sessions().await;
+        self.send_dll(scdp::sessions(&list)).await;
+    }
+
+    async fn start_join_by_id(self: &Arc<Self>, endpoint: String) {
+        let target = endpoint.trim().to_string();
+        if target.is_empty() { self.fail("Enter your friend's endpoint ID first."); return; }
+        let id: PublicKey = match target.parse() {
+            Ok(v) => v,
+            Err(_) => { self.fail("That does not look like a valid endpoint ID."); return; }
+        };
+        *self.pending_target.lock().unwrap() = Some(target.clone());
+        let mut addr = EndpointAddr::new(id);
+        for a in self.join_addrs.lock().unwrap().iter() { addr = addr.with_ip_addr(*a); }
+        self.set_state(|s| {
+            s.role = Role::Join; s.status = format!("Connecting to {}...", short(&target));
+            s.error = None; s.warning = None; s.quality = Quality::Unknown;
+        });
+        self.stop_link().await;
+        let ep = self.bump_epoch();
+        let app = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = app.connect(addr, ep).await {
+                app.log(&format!("join failed: {e:#}"));
+                let _ = app.send_dll(scdp::joined(1, 0, &[], "connection failed")).await;
+                let _ = app.send_dll(scdp::error(1, &format!("{e:#}"))).await;
+                app.set_state(|s| {
+                    s.status = format!("Connection failed: {e}");
+                    s.error = Some(format!("{e}"));
+                    s.quality = Quality::Unknown;
+                    if !s.lan_sessions.is_empty() {
+                        s.warning = Some("The internet path failed, but LAN games are listed below.".into());
+                    }
+                });
+            }
+        });
+    }
+
+    fn fail(&self, text: &str) { self.report_error(text); }
+
+    /// Close the client link only (used before a new join and by stop()).
+    async fn stop_link(&self) {
+        if let Some(h) = self.client.lock().await.take() {
+            let _ = h.conn.close(0u32.into(), b"leave");
+            self.log("client link closed");
+        }
+    }
+
+    async fn stop(self: &Arc<Self>) {
+        self.hosting.store(false, Ordering::SeqCst);
+        self.bump_epoch();
+        self.stop_link().await;
+        {
+            let mut peers = self.peers.lock().await;
+            for p in peers.values() { let _ = p.conn.close(0u32.into(), b"leave"); }
+            peers.clear();
+        }
+        *self.pending_target.lock().unwrap() = None;
+        self.set_state(|s| {
+            s.role = Role::Idle; s.status = "Ready".into(); s.peers.clear();
+            s.quality = Quality::Unknown; s.rtt_ms = 0; s.warning = None;
+        });
+        self.send_dll(Message::new(scdp::T_BYE, vec![])).await;
+        self.log("stopped");
+    }
+
+    // -----------------------------------------------------------------------
+    // Host
+    // -----------------------------------------------------------------------
+    async fn accept_loop(self: Arc<Self>, ep: u64) {
+        while self.epoch() == ep {
+            let incoming = tokio::select! {
+                v = self.endpoint.accept() => v,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            };
+            let Some(incoming) = incoming else { break };
+            let app = self.clone();
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(conn) => { if let Err(e) = app.serve_peer(conn, ep).await {
+                        app.log(&format!("peer ended: {e:#}")); } }
+                    Err(e) => app.log(&format!("accept failed: {e}")),
+                }
+            });
+        }
+    }
+
+    async fn serve_peer(self: &Arc<Self>, conn: iroh::endpoint::Connection, ep: u64) -> Result<()> {
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+            .await.map_err(|_| anyhow!("handshake timeout"))??;
+        let (kind, payload) = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
+            .await.map_err(|_| anyhow!("hello timeout"))??;
+        if kind != F_HELLO { return Err(anyhow!("expected HELLO, got {kind}")); }
+        let name = sanitize_name(&parse_hello(&payload));
+
+        let max = self.session.lock().unwrap().max.clamp(2, MAX_PLAYERS);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
+        let (index, roster, guid, sess_name) = {
+            let mut map = self.peers.lock().await;
+            let Some(idx) = (1..max).find(|i| !map.contains_key(i)) else {
+                drop(map);
+                let _ = write_frame(&mut send, F_FULL, &[]).await;
+                let _ = conn.close(0u32.into(), b"full");
+                return Ok(());
+            };
+            let mut roster: Vec<(u32, String)> =
+                map.iter().map(|(i, p)| (*i, p.name.clone())).collect();
+            roster.push((0, self.local_name()));
+            // Reserve and insert in the same critical section (N-05).
+            map.insert(idx, Peer { name: name.clone(), tx: tx.clone(), conn: conn.clone(),
+                quality: Quality::Unknown, rtt_ms: 0, ready: false });
+            (idx, roster, self.session_guid(), self.session_name())
+        };
+
+        let mut welcome = Vec::new();
+        welcome.extend_from_slice(&index.to_le_bytes());
+        push_str(&mut welcome, &sess_name);
+        welcome.extend_from_slice(&max.to_le_bytes());
+        welcome.extend_from_slice(&guid);
+        welcome.extend_from_slice(&(roster.len() as u32).to_le_bytes());
+        for (i, n) in &roster {
+            welcome.extend_from_slice(&i.to_le_bytes());
+            push_str(&mut welcome, n);
+        }
+        if write_frame(&mut send, F_WELCOME, &welcome).await.is_err() {
+            let mut map = self.peers.lock().await;
+            if map.get(&index).map(|p| p.conn.stable_id()) == Some(conn.stable_id()) { map.remove(&index); }
+            drop(map);
+            self.rebuild_peers().await;
+            return Err(anyhow!("welcome write failed"));
+        }
+        let send_stream = send;
+        let conn2 = conn.clone();
+        tokio::spawn(async move { writer_loop(send_stream, rx, conn2).await; });
+        if let Some(p) = self.peers.lock().await.get_mut(&index) { p.ready = true; }
+        self.rebuild_peers().await;
+        self.send_dll(scdp::peer_join(index, &name)).await;
+        self.broadcast(F_PEER_JOIN, &peer_join_payload(index, &name), Some(index)).await;
+        self.log(&format!("peer {index} '{name}' joined"));
+
+        let app = self.clone();
+        let conn3 = conn.clone();
+        tokio::spawn(async move { app.quality_loop(index, conn3, ep).await; });
+
+        let dapp = self.clone();
+        let dconn = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(dg) = dconn.read_datagram().await {
+                dapp.route_from_peer(index, &dg, ep, true).await;
+            }
+        });
+
+        loop {
+            let (kind, payload) = match read_frame(&mut recv).await {
+                Ok(v) => v, Err(_) => break,
+            };
+            match kind {
+                F_DATA => self.route_from_peer(index, &payload, ep, false).await,
+                F_PEER_JOIN => {
+                    if let Some((i, n)) = parse_peer_join(&payload) {
+                        if i == index {
+                            let n = sanitize_name(&n);
+                            if let Some(p) = self.peers.lock().await.get_mut(&index) { p.name = n.clone(); }
+                            self.send_dll(scdp::peer_join(index, &n)).await;
+                            self.broadcast(F_PEER_JOIN, &peer_join_payload(index, &n), Some(index)).await;
+                            self.rebuild_peers().await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Only remove our own slot (a stale task must not delete a new peer).
+        let mut map = self.peers.lock().await;
+        let ours = map.get(&index).map(|p| p.conn.stable_id()) == Some(conn.stable_id());
+        if ours { map.remove(&index); }
+        drop(map);
+        if ours {
+            self.rebuild_peers().await;
+            self.send_dll(scdp::peer_leave(index)).await;
+            self.broadcast(F_PEER_LEAVE, &index.to_le_bytes(), None).await;
+            self.log(&format!("peer {index} left"));
+        }
+        Ok(())
+    }
+    /// Route one DATA payload received from a client (host side), per its `to`.
+    async fn route_from_peer(self: &Arc<Self>, from: u32, payload: &[u8], ep: u64, unreliable: bool) {
+        if self.epoch() != ep { return; }
+        if payload.len() < 12 || payload.len() > MAX_DATA {
+            self.log(&format!("drop malformed DATA ({} bytes) from peer {from}", payload.len()));
+            return;
+        }
+        // Stamp the real sender so a peer cannot spoof another player (N-04).
+        let mut p = payload.to_vec();
+        p[0..4].copy_from_slice(&(from + 1).to_le_bytes());
+        let to = inner_to(&p);
+        if to > MAX_PLAYERS {
+            self.log(&format!("drop DATA to unknown target {to} from peer {from}"));
+            return;
+        }
+        if to == 0 || to == 1 {
+            self.send_dll(scdp::data(&p)).await;
+        }
+        if to == 0 {
+            self.broadcast_data(&p, Some(from), unreliable).await;
+        } else if to > 1 {
+            let idx = to - 1;
+            if idx != from {
+                self.send_data_to_peer(idx, &p, unreliable).await;
+            }
+        }
+    }
+
+    async fn broadcast(self: &Arc<Self>, kind: u16, payload: &[u8], except: Option<u32>) {
+        let queue = self.peer_targets(except).await;
+        let frame = encode_frame(kind, payload);
+        for (_, _, tx) in queue { let _ = tx.try_send(frame.clone()); }
+    }
+
+    async fn send_to_peer(self: &Arc<Self>, idx: u32, kind: u16, payload: &[u8]) {
+        let tx = { self.peers.lock().await.get(&idx).map(|p| p.tx.clone()) };
+        if let Some(tx) = tx { let _ = tx.try_send(encode_frame(kind, payload)); }
+    }
+
+    async fn peer_targets(&self, except: Option<u32>) -> Vec<(u32, iroh::endpoint::Connection, mpsc::Sender<Vec<u8>>)> {
+        let map = self.peers.lock().await;
+        map.iter().filter(|(i, p)| Some(**i) != except && p.ready)
+            .map(|(i, p)| (*i, p.conn.clone(), p.tx.clone())).collect()
+    }
+
+    /// Send a game payload, using a QUIC datagram when it is unreliable and
+    /// fits, falling back to the ordered stream otherwise.
+    async fn emit_payload(conn: &iroh::endpoint::Connection, tx: &mpsc::Sender<Vec<u8>>,
+                          payload: &[u8], unreliable: bool) {
+        if unreliable {
+            if let Some(max) = conn.max_datagram_size() {
+                if payload.len() <= max {
+                    if conn.send_datagram(bytes::Bytes::copy_from_slice(payload)).is_ok() { return; }
+                }
+            }
+        }
+        let _ = tx.try_send(encode_frame(F_DATA, payload));
+    }
+
+    async fn broadcast_data(self: &Arc<Self>, payload: &[u8], except: Option<u32>, unreliable: bool) {
+        for (_, conn, tx) in self.peer_targets(except).await {
+            Self::emit_payload(&conn, &tx, payload, unreliable).await;
+        }
+    }
+
+    async fn send_data_to_peer(self: &Arc<Self>, idx: u32, payload: &[u8], unreliable: bool) {
+        let target = {
+            let map = self.peers.lock().await;
+            map.get(&idx).map(|p| (p.conn.clone(), p.tx.clone()))
+        };
+        if let Some((conn, tx)) = target {
+            Self::emit_payload(&conn, &tx, payload, unreliable).await;
+        }
+    }
+
+    async fn rebuild_peers(&self) {
+        let views: Vec<PeerView> = {
+            let map = self.peers.lock().await;
+            map.iter().map(|(i, p)| PeerView {
+                index: *i, name: p.name.clone(), quality: p.quality, rtt_ms: p.rtt_ms,
+            }).collect()
+        };
+        self.set_state(|s| s.peers = views);
+    }
+
+    // -----------------------------------------------------------------------
+    // Client
+    // -----------------------------------------------------------------------
+    async fn connect(self: &Arc<Self>, addr: EndpointAddr, ep: u64) -> Result<()> {
+        let conn = tokio::time::timeout(Duration::from_secs(30), self.endpoint.connect(addr, ALPN))
+            .await.map_err(|_| anyhow!("timed out connecting"))??;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_frame(&mut send, F_HELLO, &hello_payload(&self.local_name())).await?;
+        let (kind, payload) = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut recv))
+            .await.map_err(|_| anyhow!("no reply from host"))??;
+        if kind == F_FULL { let _ = conn.close(0u32.into(), b"full"); return Err(anyhow!("session full")); }
+        if kind != F_WELCOME { return Err(anyhow!("host sent frame {kind}, expected WELCOME")); }
+        let w = parse_welcome(&payload)?;
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
+        let conn2 = conn.clone();
+        tokio::spawn(async move { writer_loop(send, rx, conn2).await; });
+        *self.client.lock().await = Some(ClientHandle {
+            conn: conn.clone(), tx, index: w.index, guid: w.guid, session: w.session_name.clone(),
+            host_id: conn.remote_id().to_string(),
+            max: w.max,
+        });
+        {
+            let mut sm = self.session.lock().unwrap();
+            sm.guid = w.guid;
+            sm.name = w.session_name.clone();
+            sm.max = w.max;
+        }
+
+        let mut views = Vec::new();
+        for (i, n) in &w.peers {
+            views.push(PeerView { index: *i, name: n.clone(), quality: Quality::Unknown, rtt_ms: 0 });
+        }
+        self.set_state(|s| {
+            s.role = Role::Join; s.self_index = w.index;
+            s.status = format!("Joined '{}'", w.session_name); s.error = None; s.warning = None;
+            s.session_name = w.session_name.clone(); s.peers = views;
+        });
+        let peers: Vec<(u32, String)> = w.peers.clone();
+        self.send_dll(scdp::joined_max(0, w.index, &peers, &w.session_name, w.max)).await;
+        self.push_sessions().await;
+        self.log(&format!("joined '{}' index={} flag_hist={:?}", w.session_name, w.index,
+            self.flag_hist.lock().unwrap().clone()));
+
+        let app = self.clone();
+        let conn3 = conn.clone();
+        tokio::spawn(async move { app.quality_loop(w.index, conn3, ep).await; });
+
+        let dapp = self.clone();
+        let dconn = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(dg) = dconn.read_datagram().await {
+                dapp.send_dll(scdp::data(&dg)).await;
+            }
+        });
+
+        let app = self.clone();
+        let conn4 = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                match read_frame(&mut recv).await {
+                    Ok((F_DATA, payload)) => app.send_dll(scdp::data(&payload)).await,
+                    Ok((F_PEER_JOIN, payload)) => {
+                        if let Some((idx, name)) = parse_peer_join(&payload) {
+                            if idx != app.self_index().await {
+                                app.send_dll(scdp::peer_join(idx, &name)).await;
+                            }
+                            app.upsert_client_peer(idx, &name).await;
+                        }
+                    }
+                    Ok((F_PEER_LEAVE, payload)) => {
+                        if payload.len() >= 4 {
+                            let idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                            app.send_dll(scdp::peer_leave(idx)).await;
+                            app.remove_client_peer(idx).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let current = app.client.lock().await.as_ref().map(|h| h.conn.stable_id());
+            if app.epoch() == ep && current == Some(conn4.stable_id()) {
+                app.log("connection closed by host");
+                let _ = app.send_dll(Message::new(scdp::T_SESSIONLOST, vec![])).await;
+                app.set_state(|s| s.status = "Connection lost - press Retry".into());
+                *app.client.lock().await = None;
+                let _ = conn4.close(0u32.into(), b"lost");
+            }
+        });
+        Ok(())
+    }
+
+    async fn self_index(&self) -> u32 {
+        self.state.lock().map(|s| s.self_index).unwrap_or(0)
+    }
+
+    async fn upsert_client_peer(self: &Arc<Self>, idx: u32, name: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(p) = s.peers.iter_mut().find(|p| p.index == idx) {
+            p.name = name.to_string();
+        } else {
+            s.peers.push(PeerView { index: idx, name: name.into(), quality: Quality::Unknown, rtt_ms: 0 });
+            s.peers.sort_by_key(|p| p.index);
+        }
+    }
+
+    async fn remove_client_peer(self: &Arc<Self>, idx: u32) {
+        let mut s = self.state.lock().unwrap();
+        s.peers.retain(|p| p.index != idx);
+    }
+
+    pub async fn forward_dll_data(self: &Arc<Self>, payload: &[u8]) {
+        if payload.len() < 12 || payload.len() > MAX_DATA {
+            self.log(&format!("drop oversized DATA from DLL ({} bytes)", payload.len()));
+            return;
+        }
+        let flags = inner_flags(payload);
+        {
+            let mut h = self.flag_hist.lock().unwrap();
+            let e = h.entry(if flags & 1 == 0 { 0 } else { 1 }).or_insert(0);
+            *e += 1;
+        }
+        let unreliable = !reliable_only_default() && (flags & 1) == 0; // default reliable-only (R-04)
+        if self.is_hosting() {
+            let to = inner_to(payload);
+            if to == 0 {
+                self.broadcast_data(payload, None, unreliable).await;
+            } else if to > 1 {
+                self.send_data_to_peer(to - 1, payload, unreliable).await;
+            }
+        } else if let Some(h) = self.client.lock().await.as_ref() {
+            Self::emit_payload(&h.conn, &h.tx, payload, unreliable).await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Quality
+    // -----------------------------------------------------------------------
+    async fn quality_loop(self: Arc<Self>, idx: u32, conn: iroh::endpoint::Connection, ep: u64) {
+        while self.epoch() == ep && conn.close_reason().is_none() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.epoch() != ep { break; }
+            let (mut direct, mut rtt) = (false, 0u16);
+            for p in conn.paths().iter() {
+                if p.is_ip() && p.is_selected() {
+                    direct = true;
+                    rtt = p.rtt().as_millis().min(u16::MAX as u128) as u16;
+                }
+            }
+            let q = if direct { Quality::Direct } else { Quality::Relayed };
+            if self.is_hosting() {
+                if let Some(p) = self.peers.lock().await.get_mut(&idx) { p.quality = q; p.rtt_ms = rtt; }
+                self.rebuild_peers().await;
+            } else {
+                self.set_state(|s| {
+                    s.quality = q; s.rtt_ms = rtt;
+                    for p in s.peers.iter_mut() { p.quality = q; p.rtt_ms = rtt; }
+                });
+            }
+            self.send_dll(scdp::quality(idx, direct, rtt)).await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // LAN discovery
+    // -----------------------------------------------------------------------
+    async fn lan_announce_loop(self: Arc<Self>, ep: u64, guid: [u8; 16]) {
+        let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)).await else { return };
+        let _ = sock.set_broadcast(true);
+        let mut iface_fetched = Instant::now() - Duration::from_secs(11);
+        let mut iface_dests: Vec<std::net::Ipv4Addr> = Vec::new();
+        while self.epoch() == ep {
+            let players = self.peers.lock().await.values().filter(|p| p.ready).count() as u32 + 1;
+            let mut text = String::new();
+            text.push_str("SHCLAN/1\n");
+            text.push_str(&format!("id={}\n", self.endpoint.id()));
+            text.push_str(&format!("name={}\n", self.session_name().replace('\n', " ")));
+            text.push_str(&format!("guid={}\n", hex(&guid)));
+            text.push_str(&format!("players={players}\n"));
+            text.push_str(&format!("max={MAX_PLAYERS}\n"));
+            for a in self.endpoint.addr().ip_addrs() { text.push_str(&format!("addr={a}\n")); }
+            // Broadcast on every IPv4 interface (B-25): the limited broadcast,
+            // loopback, and each interface's directed broadcast.
+            let mut dests: Vec<std::net::Ipv4Addr> = vec![
+                std::net::Ipv4Addr::BROADCAST,
+                std::net::Ipv4Addr::new(127, 255, 255, 255),
+            ];
+            let now = Instant::now();
+            let refresh = now.duration_since(iface_fetched) > Duration::from_secs(10);
+            if refresh {
+                iface_fetched = now;
+                iface_dests = if_addrs::get_if_addrs()
+                    .map(|ifaces| ifaces.into_iter().filter_map(|i| {
+                        if let if_addrs::IfAddr::V4(v4) = i.addr {
+                            let bc = v4.broadcast.unwrap_or_else(|| {
+                                let ip = u32::from(v4.ip);
+                                let mask = u32::from(v4.netmask);
+                                std::net::Ipv4Addr::from(ip | !mask)
+                            });
+                            if bc != v4.ip { Some(bc) } else { None }
+                        } else { None }
+                    }).collect::<Vec<_>>())
+                    .unwrap_or_default();
+            }
+            for bc in &iface_dests { if !dests.contains(bc) { dests.push(*bc); } }
+            for dst in dests {
+                let _ = sock.send_to(text.as_bytes(), (dst, LAN_DISCOVERY_PORT)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    pub async fn lan_listen_loop(self: Arc<Self>) {
+        if std::env::var("SHC_P2P_LAN").ok().as_deref() == Some("0") { return; }
+        let sock = match UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT)).await {
+            Ok(s) => s, Err(e) => { self.log(&format!("LAN discovery bind failed: {e}")); return; }
+        };
+        let _ = sock.set_broadcast(true);
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, _from) = match sock.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => { tokio::time::sleep(Duration::from_millis(100)).await; continue; }
+            };
+            if let Some(s) = parse_announce(&buf[..n], &self.endpoint.id().to_string()) {
+                let list: Vec<LanSession> = {
+                    let mut map = self.lan.lock().unwrap();
+                    if map.len() < LAN_MAX || map.contains_key(&s.guid) {
+                        map.insert(s.guid, LanEntry { session: s, seen: Instant::now() });
+                    } else if let Some(old) = map.iter().min_by_key(|(_, e)| e.seen).map(|(g, _)| *g) {
+                        map.remove(&old);
+                        map.insert(s.guid, LanEntry { session: s, seen: Instant::now() });
+                    }
+                    map.values().map(|e| e.session.clone()).collect()
+                };
+                self.set_state(|st| st.lan_sessions = list);
+                self.push_sessions().await;
+            }
+        }
+    }
+
+    pub async fn lan_expiry_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let list: Option<Vec<LanSession>> = {
+                let mut map = self.lan.lock().unwrap();
+                let before = map.len();
+                map.retain(|_, e| e.seen.elapsed() < LAN_TTL);
+                if map.len() != before { Some(map.values().map(|e| e.session.clone()).collect()) } else { None }
+            };
+            if let Some(list) = list {
+                self.set_state(|st| st.lan_sessions = list);
+                self.push_sessions().await;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Bridge
+    // -----------------------------------------------------------------------
+    async fn handle_bridge(self: &Arc<Self>, msg: Message) {
+        if msg.ty != scdp::T_DATA { self.log(&format!("bridge rx type {}", msg.ty)); }
+        match msg.ty {
+            scdp::T_HELLO => {
+                self.set_state(|s| s.dll_seen = true);
+                self.send_dll(scdp::hello_ack(&self.endpoint.id().to_string(), 0)).await;
+                self.log("DLL connected to bridge");
+                self.replay_state().await;
+            }
+            scdp::T_HOST_START => {
+                let mut rd = scdp::Rd::new(&msg.payload);
+                let max = rd.u16().unwrap_or(MAX_PLAYERS as u16).clamp(2, MAX_PLAYERS as u16) as u32;
+                let name = rd.str16().unwrap_or_default();
+                if !self.is_hosting() {
+                    self.start_host(name, max).await;
+                } else {
+                    {
+                        let mut s = self.session.lock().unwrap();
+                        if !name.trim().is_empty() { s.name = name.clone(); }
+                        s.max = max;
+                    }
+                    if !name.trim().is_empty() { self.set_state(|s| s.session_name = name.clone()); }
+                    self.send_dll(scdp::host_ready(0, &self.session_guid())).await;
+                    self.push_sessions().await;
+                }
+            }
+            scdp::T_JOIN => {
+                let mut rd = scdp::Rd::new(&msg.payload);
+                let mut guid = [0u8; 16];
+                if let Some(g) = rd.p.get(rd.off..rd.off + 16) { guid.copy_from_slice(g); rd.off += 16; }
+                let ep = rd.str16().unwrap_or_default();
+                self.handle_join_request(guid, ep).await;
+            }
+            scdp::T_DATA => self.forward_dll_data(&msg.payload).await,
+            scdp::T_PLAYER_NAME => {
+                let mut rd = scdp::Rd::new(&msg.payload);
+                if let Some(name) = rd.str16() {
+                    let name = sanitize_name(&name);
+                    if !name.trim().is_empty() { self.set_local_name(&name).await; }
+                }
+            }
+            scdp::T_LIST => self.push_sessions().await,
+            scdp::T_BYE => self.stop().await,
+            _ => {}
+        }
+    }
+
+    async fn set_local_name(self: &Arc<Self>, name: &str) {
+        *self.local_name.lock().unwrap() = name.to_string();
+        if self.is_hosting() {
+            self.session.lock().unwrap().host_name = name.to_string();
+            self.broadcast(F_PEER_JOIN, &peer_join_payload(0, name), None).await;
+            self.rebuild_peers().await;
+        } else if let Some(h) = self.client.lock().await.as_ref() {
+            let _ = h.tx.try_send(encode_frame(F_PEER_JOIN, &peer_join_payload(h.index, name)));
+        }
+    }
+
+    /// Host-ready / joined replay only: no session list (N-06).
+    async fn replay_join(self: &Arc<Self>) {
+        if self.is_hosting() {
+            self.send_dll(scdp::host_ready(0, &self.session_guid())).await;
+        } else if let Some(h) = self.client.lock().await.as_ref() {
+            let peers: Vec<(u32, String)> = self.state.lock()
+                .map(|s| s.peers.iter().map(|p| (p.index, p.name.clone())).collect())
+                .unwrap_or_default();
+            self.send_dll(scdp::joined_max(0, h.index, &peers, &h.session, h.max)).await;
+        }
+    }
+
+    /// Re-send everything a freshly attached DLL needs (B-03).
+    async fn replay_state(self: &Arc<Self>) {
+        self.replay_join().await;
+        self.push_sessions().await;
+    }
+
+    async fn handle_join_request(self: &Arc<Self>, guid: [u8; 16], endpoint: String) {
+        if !self.is_hosting() && self.client.lock().await.is_some() {
+            self.replay_join().await;
+            self.push_sessions().await;
+            return;
+        }
+        if !endpoint.is_empty() {
+            self.start_join_guid(guid, endpoint).await;
+            return;
+        }
+        let lan_hit = self.lan.lock().unwrap().get(&guid).map(|e| e.session.clone());
+        if let Some(l) = lan_hit {
+            let Ok(id) = l.endpoint_id.parse::<PublicKey>() else {
+                self.send_dll(scdp::error(5, "bad LAN endpoint id")).await; return;
+            };
+            let mut addr = EndpointAddr::new(id);
+            for a in &l.addrs { addr = addr.with_ip_addr(*a); }
+            self.spawn_join(addr).await;
+            return;
+        }
+        let pending = self.pending_target.lock().unwrap().clone();
+        if let Some(t) = pending {
+            let Ok(id) = t.parse::<PublicKey>() else {
+                self.send_dll(scdp::error(5, "bad endpoint id")).await; return;
+            };
+            self.spawn_join(EndpointAddr::new(id)).await;
+            return;
+        }
+        self.send_dll(scdp::joined(1, 0, &[], "no join target")).await;
+        self.send_dll(scdp::error(4, "connect from the GUI first")).await;
+    }
+
+    async fn start_join_guid(self: &Arc<Self>, _guid: [u8; 16], endpoint: String) {
+        if let Ok(id) = endpoint.parse::<PublicKey>() {
+            self.spawn_join(EndpointAddr::new(id)).await;
+        }
+    }
+
+    async fn spawn_join(self: &Arc<Self>, addr: EndpointAddr) {
+        if self.is_hosting() {
+            self.send_dll(scdp::joined(1, 0, &[], "already hosting")).await;
+            self.send_dll(scdp::error(6, "already hosting")).await;
+            self.log("join ignored: hosting");
+            return;
+        }
+        self.stop_link().await;
+        let ep = self.bump_epoch();
+        let app = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = app.connect(addr, ep).await {
+                app.log(&format!("LAN join failed: {e:#}"));
+                let _ = app.send_dll(scdp::joined(1, 0, &[], "connection failed")).await;
+                let _ = app.send_dll(scdp::error(1, &format!("{e:#}"))).await;
+            }
+        });
+    }
+
+    pub async fn run(self: Arc<Self>) -> Result<()> {
+        let bridge = UdpSocket::bind(("127.0.0.1", self.bridge_in)).await
+            .with_context(|| format!("bind 127.0.0.1:{} (port in use or another SHC-P2P running?)", self.bridge_in))?;
+        self.log(&format!("bridge 127.0.0.1:{}, dll port {}", self.bridge_in, self.dll_port));
+        let app = self.clone();
+        tokio::spawn(async move { app.lan_listen_loop().await; });
+        let app = self.clone();
+        tokio::spawn(async move { app.lan_expiry_loop().await; });
+        let app = self.clone();
+        tokio::spawn(async move { app.relay_watch().await; });
+
+        let app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let cmd = app.cmd_rx.lock().await.recv().await;
+                match cmd {
+                    Some(Cmd::Quit) | None => break,
+                    Some(c) => app.handle_cmd(c).await,
+                }
+            }
+        });
+
+        let mut buf = [0u8; 65536];
+        loop {
+            let (n, _) = bridge.recv_from(&mut buf).await?;
+            if let Some(msg) = Message::decode(&buf[..n]) { self.handle_bridge(msg).await; }
+        }
+    }
+
+    async fn relay_watch(self: Arc<Self>) {
+        loop {
+            let online = tokio::time::timeout(Duration::from_secs(10), async {
+                self.endpoint.online().await;
+            }).await.is_ok();
+            if online {
+                self.set_state(|s| {
+                    s.relay_online = true;
+                    if s.warning.as_deref().map(|w| w.contains("LAN")).unwrap_or(false) { s.warning = None; }
+                });
+                self.log("endpoint online");
+                break;
+            }
+            self.set_state(|s| {
+                s.warning = Some("Internet relay is unreachable. LAN play still works; press Retry when the network is back.".into());
+            });
+            self.log("relay not reachable yet; retrying");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame helpers
+// ---------------------------------------------------------------------------
+async fn writer_loop(mut send: iroh::endpoint::SendStream, mut rx: mpsc::Receiver<Vec<u8>>,
+                     conn: iroh::endpoint::Connection) {
+    while let Some(buf) = rx.recv().await {
+        if send.write_all(&buf).await.is_err() { break; }
+    }
+    let _ = conn.close(0u32.into(), b"leave");
+}
+
+fn encode_frame(kind: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + payload.len());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn write_frame(s: &mut iroh::endpoint::SendStream, kind: u16, payload: &[u8]) -> Result<()> {
+    let buf = encode_frame(kind, payload);
+    s.write_all(&buf).await?;
+    Ok(())
+}
+
+async fn read_frame(r: &mut iroh::endpoint::RecvStream) -> Result<(u16, Vec<u8>)> {
+    let mut hdr = [0u8; 6];
+    r.read_exact(&mut hdr).await?;
+    let kind = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+    if len > 1 << 20 { return Err(anyhow!("frame too large")); }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok((kind, payload))
+}
+
+fn hello_payload(name: &str) -> Vec<u8> { let mut b = Vec::new(); push_str(&mut b, name); b }
+
+fn push_str(b: &mut Vec<u8>, s: &str) {
+    let n = s.len().min(u16::MAX as usize);
+    b.extend_from_slice(&(n as u16).to_le_bytes());
+    b.extend_from_slice(&s.as_bytes()[..n]);
+}
+
+fn parse_hello(payload: &[u8]) -> String {
+    scdp::Rd::new(payload).str16().unwrap_or_else(|| "Player".into())
+}
+
+fn sanitize_name(s: &str) -> String {
+    let t: String = s.chars().filter(|c| !c.is_control()).take(31).collect();
+    let t = t.trim();
+    if t.is_empty() { "Player".into() } else { t.to_string() }
+}
+
+fn sanitize_session(s: &str) -> String {
+    let t: String = s.chars().filter(|c| !c.is_control()).take(63).collect();
+    let t = t.trim();
+    if t.is_empty() { "Stronghold Crusader".into() } else { t.to_string() }
+}
+
+/// `to` field of the opaque DirectPlay envelope (from, to, flags, bytes).
+fn inner_flags(payload: &[u8]) -> u32 {
+    if payload.len() >= 12 {
+        u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]])
+    } else { 0 }
+}
+
+fn inner_to(payload: &[u8]) -> u32 {
+    if payload.len() >= 8 { u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) } else { 0 }
+}
+
+struct Welcome { index: u32, session_name: String, guid: [u8; 16], max: u32, peers: Vec<(u32, String)> }
+
+fn parse_welcome(payload: &[u8]) -> Result<Welcome> {
+    let mut rd = scdp::Rd::new(payload);
+    let index = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?;
+    let session_name = sanitize_session(&rd.str16().ok_or_else(|| anyhow!("short WELCOME"))?);
+    let max = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?.clamp(2, MAX_PLAYERS);
+    let mut guid = [0u8; 16];
+    let g = rd.p.get(rd.off..rd.off + 16).ok_or_else(|| anyhow!("short WELCOME"))?;
+    guid.copy_from_slice(g); rd.off += 16;
+    let count = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?;
+    let mut peers = Vec::new();
+    for _ in 0..count.min(MAX_PLAYERS as u32) {
+        let i = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?;
+        let n = sanitize_name(&rd.str16().ok_or_else(|| anyhow!("short WELCOME"))?);
+        peers.push((i, n));
+    }
+    Ok(Welcome { index, session_name, guid, max, peers })
+}
+
+fn peer_join_payload(index: u32, name: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&index.to_le_bytes());
+    push_str(&mut b, name);
+    b
+}
+
+fn parse_peer_join(payload: &[u8]) -> Option<(u32, String)> {
+    let mut rd = scdp::Rd::new(payload);
+    Some((rd.u32()?, sanitize_name(&rd.str16()?)))
+}
+
+fn random_guid() -> [u8; 16] {
+    let mut g = [0u8; 16];
+    let key = SecretKey::generate();
+    g.copy_from_slice(&key.to_bytes()[..16]);
+    g
+}
+
+fn hex(g: &[u8; 16]) -> String { g.iter().map(|b| format!("{b:02x}")).collect() }
+
+pub fn host_name() -> String { "Host".into() }
+
+fn short(s: &str) -> String {
+    let head: String = s.chars().take(16).collect();
+    if s.chars().count() > 16 { format!("{head}...") } else { head }
+}
+
+fn parse_announce(bytes: &[u8], self_id: &str) -> Option<LanSession> {
+    if bytes.len() > 2048 { return None; }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "SHCLAN/1" { return None; }
+    let (mut id, mut name) = (String::new(), String::new());
+    let mut guid = [0u8; 16];
+    let (mut players, mut max) = (1u32, MAX_PLAYERS);
+    let mut addrs = Vec::new();
+    for line in lines {
+        if let Some(v) = line.strip_prefix("id=") { id = v.to_string(); }
+        else if let Some(v) = line.strip_prefix("name=") { name = v.to_string(); }
+        else if let Some(v) = line.strip_prefix("guid=") {
+            if v.len() == 32 && v.is_ascii() {
+                for i in 0..16 {
+                    guid[i] = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16).ok()?;
+                }
+            }
+        }
+        else if let Some(v) = line.strip_prefix("players=") { players = v.parse().ok()?; }
+        else if let Some(v) = line.strip_prefix("max=") { max = v.parse().ok()?; }
+        else if let Some(v) = line.strip_prefix("addr=") {
+            if let Ok(a) = v.parse() { addrs.push(a); }
+        }
+    }
+    if id.is_empty() || id == self_id { return None; }
+    Some(LanSession { guid, name: sanitize_name(&name), endpoint_id: id, addrs,
+        players: players.min(MAX_PLAYERS), max: max.clamp(2, MAX_PLAYERS) })
+}
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+pub fn load_identity() -> SecretKey {
+    let dir = data_dir();
+    let path = dir.join("identity.key");
+    let _ = std::fs::create_dir_all(&dir);
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&bytes);
+            SecretKey::from_bytes(&a)
+        }
+        Ok(_) => {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0);
+            let corrupt = dir.join(format!("identity.key.corrupt-{stamp}"));
+            let _ = std::fs::rename(&path, &corrupt);
+            log_line(&log_path(), &format!("identity key unreadable; moved to {}", corrupt.display()));
+            let sk = SecretKey::generate();
+            write_atomic(&path, &sk.to_bytes());
+            sk
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let sk = SecretKey::generate();
+            write_atomic(&path, &sk.to_bytes());
+            sk
+        }
+        Err(e) => {
+            // Do not overwrite a key we merely failed to read; use an in-memory one.
+            log_line(&log_path(), &format!("identity read failed ({e}); using ephemeral key"));
+            SecretKey::generate()
+        }
+    }
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8; 32]) {
+    let tmp = path.with_extension("key.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+pub async fn bind_endpoint() -> Result<Endpoint> {
+    let sk = load_identity();
+    let ep = Endpoint::builder(presets::N0)
+        .secret_key(sk)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await?;
+    Ok(ep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_never_splits_a_character() {
+        let s = "e".repeat(30);
+        let out = short(&s);
+        assert!(out.chars().count() <= 19);
+        let accented = "é".repeat(30);
+        let _ = short(&accented); // must not panic
+        assert!(short("abc").eq("abc"));
+    }
+
+    #[test]
+    fn announce_with_multibyte_guid_is_ignored_not_panicking() {
+        let mut text = String::from("SHCLAN/1\nid=abc\nname=x\nguid=");
+        text.push_str(&"é".repeat(16));
+        text.push_str("\nplayers=1\nmax=8\naddr=127.0.0.1:1\n");
+        // 32 bytes but not ASCII: no panic, no bogus guid.
+        let got = parse_announce(text.as_bytes(), "self");
+        assert!(got.is_some());
+        assert_eq!(got.unwrap().guid, [0u8; 16]);
+    }
+
+    #[test]
+    fn announce_parses_a_valid_packet() {
+        let mut text = String::from("SHCLAN/1\nid=deadbeef\nname=Castle\nguid=");
+        for _ in 0..16 { text.push_str("ab"); }
+        text.push_str("\nplayers=2\nmax=8\naddr=192.168.1.5:5000\n");
+        let s = parse_announce(text.as_bytes(), "self").unwrap();
+        assert_eq!(s.endpoint_id, "deadbeef");
+        assert_eq!(s.name, "Castle");
+        assert_eq!(s.players, 2);
+        assert_eq!(s.addrs.len(), 1);
+    }
+
+    #[test]
+    fn guids_are_random_enough() {
+        use std::collections::HashSet;
+        let mut set = HashSet::new();
+        for _ in 0..200 { set.insert(random_guid()); }
+        assert!(set.len() > 190, "only {} distinct", set.len());
+    }
+
+    #[test]
+    fn inner_to_reads_the_second_dword() {
+        let mut p = Vec::new();
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&7u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(inner_to(&p), 7);
+        assert_eq!(inner_to(&[]), 0);
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

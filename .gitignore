@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+**/target/
+
+# Sidecar build output
+/sidecar/target/
+
+# Test-generated state (never commit identities or logs)
+dist/e2e-*/
+dist/it-*/
+dist/x.out
+dist/x.err
+dist/gui.out
+dist/gui.err
+dist/probe.py
+
+# Local identity / secrets
+*.key
+identity.key
+identity.key.corrupt-*
+
+# Editor/OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

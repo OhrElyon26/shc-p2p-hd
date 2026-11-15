@@ -1,0 +1,211 @@
+﻿//! Minimal two-screen egui GUI (Home / Session), per Phase 0 answer Q4.
+use std::sync::Arc;
+
+use crate::app::{App, Cmd, Quality, Role};
+
+pub struct Gui {
+    app: Arc<App>,
+    join_id: String,
+    session_name: String,
+    lan: bool,
+    copied_at: Option<std::time::Instant>,
+}
+
+impl Gui {
+    pub fn new(app: Arc<App>) -> Self {
+        let lan = app.snapshot().lan_mode;
+        Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan, copied_at: None }
+    }
+}
+
+impl eframe::App for Gui {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        let s = self.app.snapshot();
+
+        egui::Panel::top("top").show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("SHC-P2P");
+                ui.separator();
+                let (q, color) = match s.quality {
+                    Quality::Direct => ("Direct", egui::Color32::from_rgb(46, 160, 67)),
+                    Quality::Relayed => ("Relayed", egui::Color32::from_rgb(210, 153, 34)),
+                    Quality::Unknown => ("unknown", egui::Color32::GRAY),
+                };
+                ui.colored_label(color, format!("* {q}"));
+                if s.rtt_ms > 0 { ui.label(format!("{} ms", s.rtt_ms)); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if s.relay_online {
+                        ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "online");
+                    } else {
+                        ui.colored_label(egui::Color32::GRAY, "starting...");
+                    }
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            match s.role {
+                Role::Idle => self.home(ui, &s),
+                _ => self.session(ui, &s),
+            }
+        });
+    }
+}
+
+impl Gui {
+    fn home(&mut self, ui: &mut egui::Ui, s: &crate::app::AppState) {
+        ui.add_space(8.0);
+        ui.heading("Play Stronghold Crusader over the internet or LAN");
+        ui.add_space(12.0);
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Your endpoint ID").strong());
+            ui.horizontal(|ui| {
+                let mut id = s.endpoint_id.clone();
+                ui.add(egui::TextEdit::singleline(&mut id).desired_width(460.0).font(egui::TextStyle::Monospace));
+                if ui.button("Copy").clicked() {
+                    // Write the OS clipboard directly; egui's OutputCommand
+                    // clipboard path can be dropped before the frame is flushed.
+                    let _ = arboard::Clipboard::new()
+                        .and_then(|mut cb| cb.set_text(s.endpoint_id.clone()));
+                    self.copied_at = Some(std::time::Instant::now());
+                }
+                if self.copied_at.map(|t| t.elapsed().as_secs() < 2).unwrap_or(false) {
+                    ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "copied");
+                }
+            });
+            ui.label(egui::RichText::new("Send this to your friend. It is public, like a phone number.").small());
+        });
+
+        ui.add_space(14.0);
+        ui.columns(2, |cols| {
+            cols[0].group(|ui| {
+                ui.heading("Host");
+                ui.label("Session name");
+                ui.add(egui::TextEdit::singleline(&mut self.session_name).desired_width(f32::INFINITY));
+                if ui.add_sized([160.0, 32.0], egui::Button::new("Host a game")).clicked() {
+                    self.app.send_cmd(Cmd::Host { name: self.session_name.clone() });
+                }
+                ui.label(egui::RichText::new("Start the game and create a session.").small());
+            });
+            cols[1].group(|ui| {
+                ui.heading("Join");
+                ui.label("Friend's endpoint ID");
+                ui.add(egui::TextEdit::singleline(&mut self.join_id).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    if ui.add_sized([160.0, 32.0], egui::Button::new("Join a game")).clicked() {
+                        self.app.send_cmd(Cmd::Join { endpoint: self.join_id.clone() });
+                    }
+                    if ui.checkbox(&mut self.lan, "LAN only").changed() {
+                        self.app.send_cmd(Cmd::SetLan(self.lan));
+                    }
+                });
+                ui.label(egui::RichText::new("Then pick the session in the game's lobby.").small());
+            });
+        });
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label("Status:");
+            ui.label(egui::RichText::new(&s.status).strong());
+        });
+        if let Some(err) = &s.error {
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("Warning: {err}"));
+            if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
+        }
+        if let Some(warn) = &s.warning {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(210, 153, 34), format!("! {warn}"));
+                if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
+            });
+        }
+        if !s.lan_sessions.is_empty() {
+            ui.add_space(8.0);
+            ui.heading("Games found on your LAN");
+            for l in &s.lan_sessions {
+                ui.label(format!("- {} - {} players", l.name, l.players));
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(
+            "The game must be running with dplayx.dll beside its EXE. \
+             Nothing needs administrator rights; delete the files to uninstall.").small());
+    }
+
+    fn session(&mut self, ui: &mut egui::Ui, s: &crate::app::AppState) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.heading(if s.role == Role::Host { "Hosting" } else { "In a session" });
+            ui.separator();
+            ui.label(&s.session_name);
+        });
+        ui.add_space(6.0);
+        ui.label(&s.status);
+        ui.add_space(10.0);
+        if s.peers.is_empty() {
+            ui.label("Waiting for players...");
+        } else {
+            egui::Grid::new("peers").striped(true).min_col_width(90.0).show(ui, |ui| {
+                ui.label(egui::RichText::new("Player").strong());
+                ui.label(egui::RichText::new("Connection").strong());
+                ui.label(egui::RichText::new("RTT").strong());
+                ui.end_row();
+                for p in &s.peers {
+                    ui.label(format!("#{} {}", p.index + 1, p.name));
+                    match p.quality {
+                        Quality::Direct => ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "Direct"),
+                        Quality::Relayed => ui.colored_label(egui::Color32::from_rgb(210, 153, 34), "Relayed"),
+                        Quality::Unknown => ui.label("unknown"),
+                    };
+                    if p.rtt_ms > 0 { ui.label(format!("{} ms", p.rtt_ms)); } else { ui.label(""); }
+                    ui.end_row();
+                }
+            });
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui.button("Leave session").clicked() { self.app.send_cmd(Cmd::Stop); }
+            if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
+            if ui.button("Open logs").clicked() {
+                let p = s.log_path.clone();
+                let _ = std::process::Command::new("explorer").arg(p).spawn();
+            }
+            if ui.button("Back").clicked() { self.app.send_cmd(Cmd::Stop); }
+        });
+        if let Some(err) = &s.error {
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("Warning: {err}"));
+        }
+        if let Some(warn) = &s.warning {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(210, 153, 34), format!("! {warn}"));
+                if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
+            });
+        }
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(
+            "If the connection is Relayed, latency is a little higher but the game still works. \
+             It switches to Direct automatically when your networks allow it.").small());
+    }
+}
+
+pub fn run(app: Arc<App>) -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 620.0])
+            .with_min_inner_size([720.0, 480.0])
+            .with_title("SHC-P2P - Stronghold Crusader multiplayer"),
+        ..Default::default()
+    };
+    eframe::run_native("SHC-P2P", opts, Box::new(move |_cc| Ok(Box::new(Gui::new(app)))))
+}
+
+
+
+
+
+
+
+
+
+

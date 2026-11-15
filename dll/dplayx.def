@@ -1,0 +1,12 @@
+LIBRARY DPLAYX
+EXPORTS
+    DirectPlayCreate      @1
+    DirectPlayEnumerateA  @2
+    DirectPlayEnumerateW  @3
+    DirectPlayEnumerate   @4
+    DirectPlayLobbyCreateA @5
+    DirectPlayLobbyCreateW @6
+    DllGetClassObject     @7 PRIVATE
+    DllCanUnloadNow       @8 PRIVATE
+    DllRegisterServer     @9 PRIVATE
+    DllUnregisterServer   @10 PRIVATE
