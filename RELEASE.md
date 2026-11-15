@@ -1,8 +1,8 @@
-﻿# SHC-P2P v1.0.4 â€” release notes
+# SHC-P2P v1.0.4 â€” release notes
 
 **Date:** 2026-11-15
 **License:** MIT
-**Baseline:** v1.0.4 (2026-11-15).
+**Baseline:** v1.0.5 (2026-11-15).
 
 **Artifacts:** `dplayx.dll` (PE32 x86), `shc-p2p.exe` (x86), `shc-p2p-x64.exe`,
 `contract_test.exe`, `README.md`, `LICENSE`, `SHA256SUMS.txt`.
@@ -43,6 +43,18 @@
   of relying on egui's deferred `OutputCommand::CopyText` which could be dropped
   before the frame flushed. The endpoint ID copies to the clipboard reliably.
 
+
+## v1.0.6 - GUI fixes (user-reported)
+
+- **Join field paste:** added a Paste button that reads the OS clipboard directly
+  into the Join field (Ctrl+V could be swallowed when the egui window lacked
+  focus). Join now shows a clear error if clicked with an empty field.
+
+- **Host/Join buttons doing nothing:** the GUI command loop now starts
+  unconditionally before the bridge bind, so Host/Join/Stop/Retry always work
+  even when the bridge port is in use. A bridge failure now reports a visible
+  error instead of silently disabling every button.
+
 ## Verification
 
 - Contract harness, no sidecar: **31/31** (added R-07 QI checks).
@@ -59,7 +71,7 @@
 |----------|-------|
 | `dplayx.dll` | 151,552 (148.0 KiB) |
 | `shc-p2p.exe` | 10,015,232 (9.6 MiB) |
-| `shc-p2p-x64.exe` | 12,149,248 (11.6 MiB) |
+| `shc-p2p-x64.exe` | 12,148,224 (11.6 MiB) |
 
 ## Still open (tracked in STATUS.md)
 
@@ -74,9 +86,9 @@ B-26 (per-slot SEH).
 ## SHA-256 (binaries)
 
 ```
-14dd9dc55a06a20327ce50a81e9b5dd75dde893321a318da051f2261e2d5430f  dplayx.dll
-1c6682c6a9ec172db9a6e0b9c770fb733854d6daf97b6988ad67a8e6d5593064  shc-p2p.exe
-16507a8d1bebdf6785d8a44fdd8f0bb7570ec541a960b568caf6d9dfa9eaffd7  shc-p2p-x64.exe
+80d4683227842cf34deb2f36e55f3a7ef499dfb6caadce6c9b15b75af070f12f  dplayx.dll
+6b7c3017fb11d963f1af0ac1792a025d6f9d20c09ed2aaf759fd3caa8db74c30  shc-p2p.exe
+15e96a49c080feb3ab46059ba4bc26f491efc5d4641554836692b96e2a7e71a7  shc-p2p-x64.exe
 ```
 
 `SHA256SUMS.txt` covers the docs and harness too. Windows 10 1809+/11 are

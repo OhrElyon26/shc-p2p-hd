@@ -9,12 +9,13 @@ pub struct Gui {
     session_name: String,
     lan: bool,
     copied_at: Option<std::time::Instant>,
+    paste_hint: bool,
 }
 
 impl Gui {
     pub fn new(app: Arc<App>) -> Self {
         let lan = app.snapshot().lan_mode;
-        Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan, copied_at: None }
+        Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan, copied_at: None, paste_hint: false }
     }
 }
 
@@ -85,6 +86,7 @@ impl Gui {
                 ui.label("Session name");
                 ui.add(egui::TextEdit::singleline(&mut self.session_name).desired_width(f32::INFINITY));
                 if ui.add_sized([160.0, 32.0], egui::Button::new("Host a game")).clicked() {
+                    self.paste_hint = false;
                     self.app.send_cmd(Cmd::Host { name: self.session_name.clone() });
                 }
                 ui.label(egui::RichText::new("Start the game and create a session.").small());
@@ -92,15 +94,34 @@ impl Gui {
             cols[1].group(|ui| {
                 ui.heading("Join");
                 ui.label("Friend's endpoint ID");
+                ui.horizontal(|ui| {
+                    if ui.button("Paste").clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if let Ok(txt) = cb.get_text() {
+                                self.join_id = txt.trim().to_string();
+                            }
+                        }
+                    }
+                    ui.label("Ctrl+V or use Paste");
+                });
                 ui.add(egui::TextEdit::singleline(&mut self.join_id).desired_width(f32::INFINITY));
                 ui.horizontal(|ui| {
                     if ui.add_sized([160.0, 32.0], egui::Button::new("Join a game")).clicked() {
-                        self.app.send_cmd(Cmd::Join { endpoint: self.join_id.clone() });
+                        if self.join_id.trim().is_empty() {
+                            self.paste_hint = true;
+                        } else {
+                            self.paste_hint = false;
+                            self.app.send_cmd(Cmd::Join { endpoint: self.join_id.clone() });
+                        }
                     }
                     if ui.checkbox(&mut self.lan, "LAN only").changed() {
                         self.app.send_cmd(Cmd::SetLan(self.lan));
                     }
                 });
+                if self.paste_hint {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80),
+                        "Paste your friend's endpoint ID first (Paste button or Ctrl+V).");
+                }
                 ui.label(egui::RichText::new("Then pick the session in the game's lobby.").small());
             });
         });
@@ -199,6 +220,7 @@ pub fn run(app: Arc<App>) -> eframe::Result<()> {
     };
     eframe::run_native("SHC-P2P", opts, Box::new(move |_cc| Ok(Box::new(Gui::new(app)))))
 }
+
 
 
 

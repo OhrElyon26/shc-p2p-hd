@@ -4,7 +4,7 @@ Restores LAN and internet multiplayer for **Stronghold Crusader HD** (GOG,
 Steam) and the original 2002 release on Windows 10/11 (Windows 7 SP1/8.1 are
 best effort - see Known limitations).
 
-Current release: **v1.0.5** (2026-11-15).
+Current release: **v1.0.6** (2026-11-15).
 
 No installer. No administrator rights. No registry. No system files touched.
 Two files, both deletable.

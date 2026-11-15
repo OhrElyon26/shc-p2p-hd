@@ -1020,16 +1020,10 @@ impl App {
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        let bridge = UdpSocket::bind(("127.0.0.1", self.bridge_in)).await
-            .with_context(|| format!("bind 127.0.0.1:{} (port in use or another SHC-P2P running?)", self.bridge_in))?;
-        self.log(&format!("bridge 127.0.0.1:{}, dll port {}", self.bridge_in, self.dll_port));
-        let app = self.clone();
-        tokio::spawn(async move { app.lan_listen_loop().await; });
-        let app = self.clone();
-        tokio::spawn(async move { app.lan_expiry_loop().await; });
-        let app = self.clone();
-        tokio::spawn(async move { app.relay_watch().await; });
-
+        // Start the command loop FIRST and unconditionally: the GUI buttons
+        // (Host/Join/Stop/Retry) must keep working even if the bridge bind
+        // below fails (e.g. port in use). Otherwise the GUI stays on Home and
+        // every click silently does nothing.
         let app = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1040,6 +1034,22 @@ impl App {
                 }
             }
         });
+
+        let bridge = match UdpSocket::bind(("127.0.0.1", self.bridge_in)).await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Cannot start bridge on 127.0.0.1:{} ({e})", self.bridge_in);
+                self.report_error(&msg);
+                return Ok(());
+            }
+        };
+        self.log(&format!("bridge 127.0.0.1:{}, dll port {}", self.bridge_in, self.dll_port));
+        let app = self.clone();
+        tokio::spawn(async move { app.lan_listen_loop().await; });
+        let app = self.clone();
+        tokio::spawn(async move { app.lan_expiry_loop().await; });
+        let app = self.clone();
+        tokio::spawn(async move { app.relay_watch().await; });
 
         let mut buf = [0u8; 65536];
         loop {
@@ -1327,6 +1337,7 @@ mod tests {
         assert_eq!(inner_to(&[]), 0);
     }
 }
+
 
 
 

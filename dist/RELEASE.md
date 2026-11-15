@@ -1,13 +1,13 @@
-﻿# SHC-P2P v1.0.4 â€” release notes
+# SHC-P2P v1.0.4 â€” release notes
 
 **Date:** 2026-11-15
 **License:** MIT
-**Baseline:** v1.0.3 (2026-11-15); applies review #3 (R-01..R-11).
+**Baseline:** v1.0.5 (2026-11-15).
 
 **Artifacts:** `dplayx.dll` (PE32 x86), `shc-p2p.exe` (x86), `shc-p2p-x64.exe`,
 `contract_test.exe`, `README.md`, `LICENSE`, `SHA256SUMS.txt`.
 
-## Fixed in 1.0.4
+## Fixed in 1.0.4 (review #3, R-01..R-11)
 
 - **R-01** â€” the DLL now updates an existing player's name on `PEER_JOIN`, so
   the host shows the joiner's in-game name instead of the OS username.
@@ -37,6 +37,24 @@
 - **R-11** â€” the LAN announce loop caches the interface list for ~10 s.
 - **N-15** â€” graceful QUIC close (`endpoint.close`) on GUI and headless exit.
 
+## v1.0.5 - clipboard fix
+
+- **Copy button now writes the OS clipboard directly with `arboard`**, instead
+  of relying on egui's deferred `OutputCommand::CopyText` which could be dropped
+  before the frame flushed. The endpoint ID copies to the clipboard reliably.
+
+
+## v1.0.6 - GUI fixes (user-reported)
+
+- **Join field paste:** added a Paste button that reads the OS clipboard directly
+  into the Join field (Ctrl+V could be swallowed when the egui window lacked
+  focus). Join now shows a clear error if clicked with an empty field.
+
+- **Host/Join buttons doing nothing:** the GUI command loop now starts
+  unconditionally before the bridge bind, so Host/Join/Stop/Retry always work
+  even when the bridge port is in use. A bridge failure now reports a visible
+  error instead of silently disabling every button.
+
 ## Verification
 
 - Contract harness, no sidecar: **31/31** (added R-07 QI checks).
@@ -52,8 +70,8 @@
 | Artifact | Bytes |
 |----------|-------|
 | `dplayx.dll` | 151,552 (148.0 KiB) |
-| `shc-p2p.exe` | 9,988,096 (9.5 MiB) |
-| `shc-p2p-x64.exe` | 12,118,016 (11.6 MiB) |
+| `shc-p2p.exe` | 10,015,232 (9.6 MiB) |
+| `shc-p2p-x64.exe` | 12,148,224 (11.6 MiB) |
 
 ## Still open (tracked in STATUS.md)
 
@@ -68,11 +86,12 @@ B-26 (per-slot SEH).
 ## SHA-256 (binaries)
 
 ```
-e56c3ea2e5e8e93b6801469b83d46ee725667581a830fa39a04d968816c20ce6  dplayx.dll
-529214f20d267f8ba27850c5cccecf2d704457012570f7359f77596d55f90592  shc-p2p.exe
-7ced974d6387ef1d9546b7aba00342802f3d81fa732bad6ba081f8f67cf2e751  shc-p2p-x64.exe
+80d4683227842cf34deb2f36e55f3a7ef499dfb6caadce6c9b15b75af070f12f  dplayx.dll
+6b7c3017fb11d963f1af0ac1792a025d6f9d20c09ed2aaf759fd3caa8db74c30  shc-p2p.exe
+15e96a49c080feb3ab46059ba4bc26f491efc5d4641554836692b96e2a7e71a7  shc-p2p-x64.exe
 ```
 
 `SHA256SUMS.txt` covers the docs and harness too. Windows 10 1809+/11 are
 supported; Win7 remains best effort (A-13).
+
 
