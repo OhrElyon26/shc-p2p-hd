@@ -1,4 +1,4 @@
-﻿//! Minimal two-screen egui GUI (Home / Session), per Phase 0 answer Q4.
+//! Minimal two-screen egui GUI (Home / Session), per Phase 0 answer Q4.
 use std::sync::Arc;
 
 use crate::app::{App, Cmd, Quality, Role};
@@ -10,12 +10,23 @@ pub struct Gui {
     lan: bool,
     copied_at: Option<std::time::Instant>,
     paste_hint: bool,
+    display_name: String,
+    first_run_name: bool,
 }
 
 impl Gui {
     pub fn new(app: Arc<App>) -> Self {
         let lan = app.snapshot().lan_mode;
-        Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan, copied_at: None, paste_hint: false }
+        let display_name = app.local_name_display();
+        let first_run_name = display_name.starts_with("Player-");
+        Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan,
+               copied_at: None, paste_hint: false, display_name, first_run_name }
+    }
+    fn save_name(&mut self) {
+        let name = self.display_name.trim().to_string();
+        if name.is_empty() { return; }
+        self.first_run_name = false;
+        self.app.send_cmd(Cmd::SetDisplayName(name));
     }
 }
 
@@ -59,6 +70,31 @@ impl Gui {
         ui.add_space(8.0);
         ui.heading("Play Stronghold Crusader over the internet or LAN");
         ui.add_space(12.0);
+
+        // Display name: first-run prompt, then an editable field.
+        if self.first_run_name {
+            ui.group(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(210, 153, 34),
+                    "Welcome! Set the name other players will see:");
+                ui.horizontal(|ui| {
+                    ui.label("Name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(240.0));
+                    if ui.button("Save").clicked() {
+                        self.save_name();
+                    }
+                });
+                ui.label(egui::RichText::new("You can change this anytime in the field below.").small());
+            });
+            ui.add_space(10.0);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Name:").strong());
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(200.0));
+                if resp.changed() { self.first_run_name = false; }
+                if ui.button("Save").clicked() { self.save_name(); }
+            });
+            ui.add_space(10.0);
+        }
 
         ui.group(|ui| {
             ui.label(egui::RichText::new("Your endpoint ID").strong());
@@ -220,6 +256,7 @@ pub fn run(app: Arc<App>) -> eframe::Result<()> {
     };
     eframe::run_native("SHC-P2P", opts, Box::new(move |_cc| Ok(Box::new(Gui::new(app)))))
 }
+
 
 
 

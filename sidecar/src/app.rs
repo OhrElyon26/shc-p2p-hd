@@ -1,4 +1,4 @@
-﻿//! SHC-P2P application core: iroh transport, SCDP bridge, session state.
+//! SHC-P2P application core: iroh transport, SCDP bridge, session state.
 //!
 //! Lifecycle rules (v1.0.1):
 //!  * One "epoch" per session. Every background loop captures the epoch it was
@@ -47,6 +47,9 @@ const F_PEER_JOIN: u16 = 3;
 const F_PEER_LEAVE: u16 = 4;
 const F_DATA: u16 = 5;
 const F_FULL: u16 = 6;
+const F_SESSION_CLOSED: u16 = 7;
+const F_PING: u16 = 8;
+const F_PONG: u16 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role { Idle, Host, Join }
@@ -172,6 +175,7 @@ pub enum Cmd {
     Stop,
     Retry,
     SetLan(bool),
+    SetDisplayName(String),
     Quit,
 }
 
@@ -203,9 +207,13 @@ impl App {
         let ep_id = endpoint.id().to_string();
         let lp = log_path();
         let (tx, rx) = mpsc::unbounded_channel();
-        let name = std::env::var("SHC_P2P_NAME")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "Player".into());
+        // Privacy: never read the OS username, machine name or profile path.
+        // Use a saved display name, an explicit env override, or a generated
+        // default (Player-XXXX). The user can change it in the GUI.
+        let name = load_display_name()
+            .or_else(|| std::env::var("SHC_P2P_NAME").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(generated_player_name);
         let mut app = Arc::new(Self {
             state: StdMutex::new(AppState::new(ep_id, lp.display().to_string())),
             endpoint, dll,
@@ -259,6 +267,7 @@ impl App {
     fn epoch(&self) -> u64 { self.epoch.load(Ordering::SeqCst) }
     fn bump_epoch(&self) -> u64 { self.epoch.fetch_add(1, Ordering::SeqCst) + 1 }
     fn local_name(&self) -> String { self.local_name.lock().unwrap().clone() }
+    pub fn local_name_display(&self) -> String { self.local_name() }
     pub fn lan_mode(&self) -> bool { self.lan_mode.load(Ordering::SeqCst) }
 
     pub async fn send_dll(&self, m: Message) {
@@ -290,6 +299,17 @@ impl App {
                 self.lan_mode.store(v, Ordering::SeqCst);
                 self.set_state(|s| s.lan_mode = v);
                 self.log(&format!("LAN-only mode {}", v));
+            }
+            Cmd::SetDisplayName(name) => {
+                let name = sanitize_name(&name);
+                *self.local_name.lock().unwrap() = name.clone();
+                self.session.lock().unwrap().host_name = name.clone();
+                save_display_name(&name);
+                self.log(&format!("display name set to '{}'", name));
+                if self.is_hosting() {
+                    self.broadcast(F_PEER_JOIN, &peer_join_payload(0, &name), None).await;
+                    self.rebuild_peers().await;
+                }
             }
             Cmd::Quit => {}
         }
@@ -407,6 +427,8 @@ impl App {
         self.hosting.store(false, Ordering::SeqCst);
         self.bump_epoch();
         self.stop_link().await;
+        // Tell every client the host is leaving (P0: host-leave disconnect).
+        self.broadcast(F_SESSION_CLOSED, &[], None).await;
         {
             let mut peers = self.peers.lock().await;
             for p in peers.values() { let _ = p.conn.close(0u32.into(), b"leave"); }
@@ -498,6 +520,20 @@ impl App {
         let app = self.clone();
         let conn3 = conn.clone();
         tokio::spawn(async move { app.quality_loop(index, conn3, ep).await; });
+
+        // Host heartbeat: send F_PING every 2s so the client can detect a dead
+        // host within ~6s even if the connection does not error (P0).
+        {
+            let tx2 = tx.clone();
+            let app2 = self.clone();
+            tokio::spawn(async move {
+                while app2.epoch() == ep {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if app2.epoch() != ep { break; }
+                    let _ = tx2.try_send(encode_frame(F_PING, &[]));
+                }
+            });
+        }
 
         let dapp = self.clone();
         let dconn = conn.clone();
@@ -684,33 +720,58 @@ impl App {
         let app = self.clone();
         let conn4 = conn.clone();
         tokio::spawn(async move {
+            // Host sends F_PING every ~2s. Track last-seen and fire SESSIONLOST
+            // if the host is silent for 6s (crashed or network loss).
+            let mut last_seen = Instant::now();
+            let mut host_left = false;
             loop {
-                match read_frame(&mut recv).await {
-                    Ok((F_DATA, payload)) => app.send_dll(scdp::data(&payload)).await,
-                    Ok((F_PEER_JOIN, payload)) => {
-                        if let Some((idx, name)) = parse_peer_join(&payload) {
-                            if idx != app.self_index().await {
-                                app.send_dll(scdp::peer_join(idx, &name)).await;
+                tokio::select! {
+                    frame = read_frame(&mut recv) => {
+                        match frame {
+                            Ok((F_DATA, payload)) => {
+                                last_seen = Instant::now();
+                                app.send_dll(scdp::data(&payload)).await;
                             }
-                            app.upsert_client_peer(idx, &name).await;
+                            Ok((F_PEER_JOIN, payload)) => {
+                                last_seen = Instant::now();
+                                if let Some((idx, name)) = parse_peer_join(&payload) {
+                                    if idx != app.self_index().await {
+                                        app.send_dll(scdp::peer_join(idx, &name)).await;
+                                    }
+                                    app.upsert_client_peer(idx, &name).await;
+                                }
+                            }
+                            Ok((F_PEER_LEAVE, payload)) => {
+                                last_seen = Instant::now();
+                                if payload.len() >= 4 {
+                                    let idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                                    app.send_dll(scdp::peer_leave(idx)).await;
+                                    app.remove_client_peer(idx).await;
+                                }
+                            }
+                            Ok((F_SESSION_CLOSED, _)) => {
+                                host_left = true;
+                                break;
+                            }
+                            Ok((F_PING, _)) => { last_seen = Instant::now(); }
+                            Ok(_) => { last_seen = Instant::now(); }
+                            Err(_) => break,
                         }
                     }
-                    Ok((F_PEER_LEAVE, payload)) => {
-                        if payload.len() >= 4 {
-                            let idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                            app.send_dll(scdp::peer_leave(idx)).await;
-                            app.remove_client_peer(idx).await;
-                        }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if last_seen.elapsed() > Duration::from_secs(6) { break; } // host gone
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
                 }
             }
             let current = app.client.lock().await.as_ref().map(|h| h.conn.stable_id());
             if app.epoch() == ep && current == Some(conn4.stable_id()) {
-                app.log("connection closed by host");
+                app.log(if host_left { "host left session" } else { "connection closed by host" });
                 let _ = app.send_dll(Message::new(scdp::T_SESSIONLOST, vec![])).await;
-                app.set_state(|s| s.status = "Connection lost - press Retry".into());
+                app.set_state(|s| {
+                    s.status = if host_left { "Host left the session".into() }
+                               else { "Connection lost - press Retry".into() };
+                    s.peers.clear();
+                });
                 *app.client.lock().await = None;
                 let _ = conn4.close(0u32.into(), b"lost");
             }
@@ -1194,6 +1255,45 @@ fn hex(g: &[u8; 16]) -> String { g.iter().map(|b| format!("{b:02x}")).collect() 
 
 pub fn host_name() -> String { "Host".into() }
 
+// ---------------------------------------------------------------------------
+// Display-name settings (privacy): stored in %LOCALAPPDATA%\SHC-P2P\settings.toml.
+// The OS username / machine name / profile path are never read.
+// ---------------------------------------------------------------------------
+pub fn settings_path() -> PathBuf { data_dir().join("settings.toml") }
+
+pub fn load_display_name() -> Option<String> {
+    let p = settings_path();
+    let text = std::fs::read_to_string(&p).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("display_name = ") {
+            let v = v.trim_matches(|c| c == '"' || c == '\'' || c == ' ');
+            if !v.is_empty() { return Some(v.to_string()); }
+        }
+    }
+    None
+}
+
+pub fn save_display_name(name: &str) {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(settings_path(), format!("display_name = \"{name}\"\n"));
+}
+
+fn generated_player_name() -> String {
+    let n = rand_suffix();
+    format!("Player-{n}")
+}
+
+fn rand_suffix() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    // xorshift (simple, non-cryptographic; fine for a display default)
+    let mut x = seed ^ 0x9E3779B97F4A7C15;
+    x ^= x >> 30; x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 27; x = x.wrapping_mul(0x94D049BB133111EB);
+    x ^= x >> 31;
+    (x as u32) % 9000 + 1000 // 1000..9999
+}
+
 fn short(s: &str) -> String {
     let head: String = s.chars().take(16).collect();
     if s.chars().count() > 16 { format!("{head}...") } else { head }
@@ -1291,7 +1391,7 @@ mod tests {
         let s = "e".repeat(30);
         let out = short(&s);
         assert!(out.chars().count() <= 19);
-        let accented = "é".repeat(30);
+        let accented = "Ã©".repeat(30);
         let _ = short(&accented); // must not panic
         assert!(short("abc").eq("abc"));
     }
@@ -1299,7 +1399,7 @@ mod tests {
     #[test]
     fn announce_with_multibyte_guid_is_ignored_not_panicking() {
         let mut text = String::from("SHCLAN/1\nid=abc\nname=x\nguid=");
-        text.push_str(&"é".repeat(16));
+        text.push_str(&"Ã©".repeat(16));
         text.push_str("\nplayers=1\nmax=8\naddr=127.0.0.1:1\n");
         // 32 bytes but not ASCII: no panic, no bogus guid.
         let got = parse_announce(text.as_bytes(), "self");
@@ -1337,6 +1437,8 @@ mod tests {
         assert_eq!(inner_to(&[]), 0);
     }
 }
+
+
 
 
 
