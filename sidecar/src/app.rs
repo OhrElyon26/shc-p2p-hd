@@ -101,6 +101,11 @@ pub struct AppState {
     pub chat_muted: Vec<u32>,
     /// Epoch-ms of the last accepted chat line, for the 5-per-2s rate limit.
     pub chat_last_ms: Vec<u64>,
+    /// True while the GUI is drawing the session screen (chat is visible).
+    pub chat_viewing: bool,
+    /// Messages dropped by our own rate limit; surfaced so the sender is not
+    /// left guessing why a line vanished.
+    pub chat_suppressed: u32,
     /// Version of this sidecar (what we advertised in HELLO).
     pub game_version: String,
     /// The host's advertised version while joined; used for mismatch display.
@@ -120,6 +125,8 @@ impl AppState {
             chat_unread: 0,
             chat_muted: Vec::new(),
             chat_last_ms: Vec::new(),
+            chat_viewing: false,
+            chat_suppressed: 0,
             game_version: std::env::var("SHC_P2P_GAME_VERSION").unwrap_or_else(|_| "unknown".into()),
             host_version: String::new(),
         }
@@ -140,6 +147,8 @@ impl Clone for AppState {
             chat_unread: self.chat_unread,
             chat_muted: self.chat_muted.clone(),
             chat_last_ms: self.chat_last_ms.clone(),
+            chat_viewing: self.chat_viewing,
+            chat_suppressed: self.chat_suppressed,
             game_version: self.game_version.clone(),
             host_version: self.host_version.clone(),
         }
@@ -306,10 +315,12 @@ impl App {
     }
     pub fn lan_mode(&self) -> bool { self.lan_mode.load(Ordering::SeqCst) }
 
-    /// Called by the GUI when the chat is actually on screen.
-    pub fn clear_chat_unread(&self) {
+    /// Called by the GUI when the chat is actually on screen: marks it as being
+    /// viewed (so new lines do not raise the unread badge) and clears the badge.
+    pub fn set_chat_viewing(&self, viewing: bool) {
         if let Ok(mut s) = self.state.lock() {
-            s.chat_unread = 0;
+            s.chat_viewing = viewing;
+            if viewing { s.chat_unread = 0; }
         }
     }
 
@@ -491,6 +502,7 @@ impl App {
         self.set_state(|s| {
             s.role = Role::Idle; s.status = "Ready".into(); s.peers.clear();
             s.quality = Quality::Unknown; s.rtt_ms = 0; s.warning = None;
+            s.chat_viewing = false; s.chat_suppressed = 0;
         });
         self.send_dll(Message::new(scdp::T_BYE, vec![])).await;
         self.log("stopped");
@@ -880,33 +892,28 @@ impl App {
     // Lobby chat
     // -----------------------------------------------------------------------
     /// Append one chat line to the local transcript (capped), newest last.
-    /// Honours per-sender mute and counts unread lines when the window is hidden.
+    /// Muted senders are dropped. Unread only counts while the session screen
+    /// is not on screen, so a visible chat never shows a stale badge.
     fn push_chat(&self, from: u32, name: &str, text: &str) -> bool {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut accepted = false;
         if let Ok(mut s) = self.state.lock() {
             if s.chat_muted.contains(&from) {
                 return false;
             }
-            s.chat.push(ChatLine {
-                from,
-                name: name.to_string(),
-                text: text.to_string(),
-                ts_ms,
-            });
+            s.chat.push(ChatLine { from, name: name.to_string(), text: text.to_string(), ts_ms });
             if s.chat.len() > CHAT_MAX {
                 let drop = s.chat.len() - CHAT_MAX;
                 s.chat.drain(0..drop);
             }
-            if s.chat_unread < 999 {
+            if !s.chat_viewing && s.chat_unread < 999 {
                 s.chat_unread += 1;
             }
-            accepted = true;
+            return true;
         }
-        accepted
+        false
     }
 
     /// Send a chat line from this sidecar to the session.
@@ -933,6 +940,8 @@ impl App {
             window.push(now);
             window.retain(|&t| now.saturating_sub(t) < 2000);
             if window.len() > 5 {
+                // Tell the sender their message was dropped, instead of silence.
+                s.chat_suppressed = s.chat_suppressed.saturating_add(1);
                 return;
             }
             s.chat_last_ms = window;

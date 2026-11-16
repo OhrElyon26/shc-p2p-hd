@@ -73,6 +73,7 @@ impl eframe::App for Gui {
 
 impl Gui {
     fn home(&mut self, ui: &mut egui::Ui, s: &crate::app::AppState) {
+        self.app.set_chat_viewing(false);
         ui.add_space(8.0);
         ui.heading("Play Stronghold Crusader over the internet or LAN");
         ui.add_space(12.0);
@@ -169,6 +170,10 @@ impl Gui {
         });
 
         ui.add_space(12.0);
+        if s.chat_unread > 0 {
+            ui.colored_label(egui::Color32::from_rgb(210, 153, 34),
+                format!("{} unread chat message(s) - open the session screen to read", s.chat_unread));
+        }
         ui.horizontal(|ui| {
             ui.label("Status:");
             ui.label(egui::RichText::new(&s.status).strong());
@@ -198,7 +203,7 @@ impl Gui {
 
     fn session(&mut self, ui: &mut egui::Ui, s: &crate::app::AppState) {
         // Viewing the session screen clears the unread badge (messages are visible).
-        self.app.clear_chat_unread();
+        self.app.set_chat_viewing(true);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.heading(if s.role == Role::Host { "Hosting" } else { "In a session" });
@@ -242,12 +247,12 @@ impl Gui {
         ui.add_space(12.0);
         // P0 #5: lobby chat. Visible while the session is open (game running).
         ui.separator();
-        ui.separator();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Chat").strong());
-            if s.chat_unread > 0 {
-                ui.label(egui::RichText::new(format!("({} unread)", s.chat_unread))
-                    .color(egui::Color32::from_rgb(210, 153, 34)));
+            ui.weak("(times UTC)");
+            if s.chat_suppressed > 0 {
+                ui.colored_label(egui::Color32::from_rgb(220, 83, 83),
+                    format!("{} message(s) dropped: you are chatting too fast", s.chat_suppressed));
             }
             if !s.chat_muted.is_empty() {
                 ui.weak(format!("muted: {}", s.chat_muted.len()));
@@ -268,7 +273,8 @@ impl Gui {
         egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
             if s.chat.is_empty() {
                 ui.weak("No messages yet.");
-            }            for line in &s.chat {
+            }
+            for line in &s.chat {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(hhmmss(line.ts_ms)).weak().monospace());
                     if s.chat_muted.contains(&line.from) {
