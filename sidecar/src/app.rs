@@ -127,7 +127,7 @@ impl AppState {
             chat_last_ms: Vec::new(),
             chat_viewing: false,
             chat_suppressed: 0,
-            game_version: std::env::var("SHC_P2P_GAME_VERSION").unwrap_or_else(|_| "unknown".into()),
+            game_version: detect_game_version(),
             host_version: String::new(),
         }
     }
@@ -204,7 +204,7 @@ pub struct App {
     pub flag_hist: StdMutex<HashMap<u32, u64>>,
     pub bridge_in: u16,
     pub dll_port: u16,
-    _instance_guard: Option<std::net::UdpSocket>,
+    instance_guard: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
 }
 
 #[derive(Debug)]
@@ -227,6 +227,88 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn log_path() -> PathBuf { data_dir().join("sidecar.log") }
+
+/// Real game build for the version column (M1). An explicit override wins; then
+/// we read the Stronghold Crusader EXE's PE version resource; then the file's
+/// size+timestamp as a stable fingerprint. Never reports "unknown" when a game
+/// install can be found at all.
+pub fn detect_game_version() -> String {
+    if let Ok(v) = std::env::var("SHC_P2P_GAME_VERSION") {
+        if !v.trim().is_empty() { return v.trim().to_string(); }
+    }
+    for exe in game_exe_candidates() {
+        if let Some(v) = pe_file_version(&exe) {
+            return v;
+        }
+        if let Ok(meta) = std::fs::metadata(&exe) {
+            if let Ok(t) = meta.modified() {
+                let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                return format!("build-{:08x}", (secs ^ meta.len()) as u32);
+            }
+        }
+    }
+    // Transport version is still a real answer: it tells peers which sidecar they run.
+    format!("shc-{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn game_exe_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("Stronghold Crusader.exe"))) {
+        out.push(p);
+    }
+    let roots = [
+        std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from),
+        std::env::var("ProgramFiles").ok().map(PathBuf::from),
+        std::env::var("SystemDrive").ok().map(|d| PathBuf::from(format!("{d}\\GOG Games"))),
+    ];
+    let subdirs = [
+        "GOG Galaxy\\Games\\Stronghold Crusader Extreme HD",
+        "GOG Games\\Stronghold Crusader Extreme HD",
+        "GOG Games\\Stronghold Crusader HD",
+        "Steam\\steamapps\\common\\Stronghold Crusader HD",
+        "Steam\\steamapps\\common\\Stronghold Crusader Extreme HD",
+    ];
+    for root in roots.into_iter().flatten() {
+        for s in subdirs {
+            out.push(root.join(s).join("Stronghold Crusader.exe"));
+        }
+    }
+    out
+}
+
+/// Read VS_FIXEDFILEINFO from a PE image without the version.dll crate wrapper.
+fn pe_file_version(path: &std::path::Path) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    // Locate the resource directory via the PE optional header.
+    let pe = u32::from_le_bytes(data.get(0x3c..0x3c + 4)?.try_into().ok()?) as usize;
+    let nsec = u16::from_le_bytes(data.get(pe + 6..pe + 8)?.try_into().ok()?) as usize;
+    let opt = pe + 24;
+    let magic = u16::from_le_bytes(data.get(opt..opt + 2)?.try_into().ok()?);
+    if magic != 0x10b { return None; } // PE32 only
+    let res_rva = u32::from_le_bytes(data.get(opt + 0x64..opt + 0x68)?.try_into().ok()?) as usize;
+    if res_rva == 0 { return None; }
+    let sections = opt + 0xE0;
+    let mut image = res_rva;
+    for i in 0..nsec {
+        let s = sections + i * 40;
+        let va = u32::from_le_bytes(data.get(s + 12..s + 16)?.try_into().ok()?) as usize;
+        let sz = u32::from_le_bytes(data.get(s + 16..s + 20)?.try_into().ok()?) as usize;
+        let raw = u32::from_le_bytes(data.get(s + 20..s + 24)?.try_into().ok()?) as usize;
+        if res_rva >= va && res_rva < va + sz { image = raw + (res_rva - va); break; }
+    }
+    // VS_FIXEDFILEINFO signature 0xFEEF04BD sits after the version resource header.
+    for i in image..data.len().saturating_sub(4) {
+        if data.get(i..i + 4)? == [0xBD, 0x04, 0xEF, 0xFE] {
+            let ms = u32::from_le_bytes(data.get(i + 8..i + 12)?.try_into().ok()?);
+            let ls = u32::from_le_bytes(data.get(i + 12..i + 16)?.try_into().ok()?);
+            if ms == 0 && ls == 0 { continue; }
+            let (a, b) = ((ms >> 16) & 0xFFFF, ms & 0xFFFF);
+            let (c, d) = ((ls >> 16) & 0xFFFF, ls & 0xFFFF);
+            return Some(if d == 0 { format!("{a}.{b}.{c}") } else { format!("{a}.{b}.{c}.{d}") });
+        }
+    }
+    None
+}
 
 pub fn log_line(path: &PathBuf, msg: &str) {
     use std::io::Write;
@@ -272,20 +354,24 @@ impl App {
             flag_hist: StdMutex::new(HashMap::new()),
             bridge_in: env_port("SHC_P2P_BRIDGE_IN", BRIDGE_IN),
             dll_port: env_port("SHC_P2P_DLL_PORT", DLL_PORT),
-            _instance_guard: None,
+            instance_guard: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         });
-        // Single-instance lock via a named kernel mutex (R-05): the second
-        // instance fails fast instead of running a dead bridge.
+        // Single-instance lock via a NAMED kernel mutex (BUG-01): an unnamed
+        // mutex never returns ERROR_ALREADY_EXISTS, and the handle must be kept
+        // alive for the whole process or the next launch succeeds.
+        const MUTEX_NAME: &str = "Local\\SHC-P2P-SingleInstance";
+        let wide: Vec<u16> = MUTEX_NAME.encode_utf16().chain(std::iter::once(0)).collect();
         let mtx = unsafe {
             windows_sys::Win32::System::Threading::CreateMutexW(
-                std::ptr::null(), 0, std::ptr::null())
+                std::ptr::null(), 0, wide.as_ptr())
         };
-        let mut already = false;
-        if !mtx.is_null() {
-            already = unsafe { windows_sys::Win32::Foundation::GetLastError() }
-                == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
-        }
-        let _ = mtx;
+        let already = if mtx.is_null() {
+            false
+        } else {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            err == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
+        };
+        app.instance_guard.store(mtx as *mut std::ffi::c_void, Ordering::SeqCst);
         if already {
             app.report_error("Another SHC-P2P instance is already running.");
             std::process::exit(2);

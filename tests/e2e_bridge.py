@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """SHC-P2P end-to-end bridge test (no game required).
 
 Starts two headless sidecars with isolated bridge ports, speaks SCDP as a fake
@@ -81,15 +81,27 @@ def start_sidecar(bridge: int, dll: int, extra, datadir: str):
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          bufsize=1)
     ep_id, port = None, None
+    seenoga = []
     for _ in range(40):
-        line = p.stdout.readline().strip()
+        line = p.stdout.readline()
+        if line == "":
+            # EOF: the child died without printing both lines(EOF). Surface why.
+            code = p.poll()
+            raise RuntimeError(
+                f"sidecar exited before reporting endpoint id/port "
+                f"(exit={code}, exe={EXE}, args={[EXE, '--headless', *extra]}, "
+                f"bridge={bridge}, data={datadir}); output={seenoga!r}")
+        line = line.strip()
+        seenoga.append(line)
         if line.startswith("endpoint_id="):
-            ep_id = line.split("=", 1)[1]
+            ep_id = line.split("=", 1)[1].strip()
         elif line.startswith("port="):
             port = int(line.split("=", 1)[1])
         if ep_id and port:
             return p, ep_id, port
-    raise RuntimeError(f"sidecar did not report endpoint id/port: {ep_id} {port}")
+    raise RuntimeError(
+        f"sidecar did not report endpoint id/port "
+        f"(ep_id={ep_id}, port={port}, output={seenoga!r})")
 
 
 def main() -> int:

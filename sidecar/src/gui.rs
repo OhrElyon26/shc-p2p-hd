@@ -85,10 +85,13 @@ impl Gui {
                     "Welcome! Set the name other players will see:");
                 ui.horizontal(|ui| {
                     ui.label("Name:");
-                    ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(240.0));
-                    if ui.button("Save").clicked() {
-                        self.save_name();
-                    }
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(240.0));
+                    // BUG-03: auto-save on Enter or focus loss, so Host/Join never
+                    // carries a stale name just because Save was not clicked.
+                    let done = r.lost_focus()
+                        || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if done { self.save_name(); }
+                    if ui.button("Save").clicked() { self.save_name(); }
                 });
                 ui.label(egui::RichText::new("You can change this anytime in the field below.").small());
             });
@@ -107,7 +110,12 @@ impl Gui {
             ui.label(egui::RichText::new("Your endpoint ID").strong());
             ui.horizontal(|ui| {
                 let mut id = s.endpoint_id.clone();
-                ui.add(egui::TextEdit::singleline(&mut id).desired_width(460.0).font(egui::TextStyle::Monospace));
+                // BUG-02: read-only, selectable text. An editable field that
+                // discards every keystroke next frame looks broken.
+                ui.add(egui::TextEdit::singleline(&mut id)
+                    .desired_width(460.0)
+                    .font(egui::TextStyle::Monospace)
+                    .interactive(false));
                 if ui.button("Copy").clicked() {
                     // Write the OS clipboard directly; egui's OutputCommand
                     // clipboard path can be dropped before the frame is flushed.
@@ -148,10 +156,20 @@ impl Gui {
                     ui.label("Ctrl+V or use Paste");
                 });
                 ui.add(egui::TextEdit::singleline(&mut self.join_id).desired_width(f32::INFINITY));
+                let id_trim = self.join_id.trim();
+                // BUG-04: iroh endpoint IDs are 64 hex chars; catch typos before dialling.
+                let id_ok = id_trim.is_empty()
+                    || (id_trim.len() == 64 && id_trim.chars().all(|c| c.is_ascii_hexdigit()));
+                if !id_trim.is_empty() && !id_ok {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 80),
+                        format!("Invalid endpoint ID - must be 64 hex characters (you have {})", id_trim.len()));
+                }
                 ui.horizontal(|ui| {
                     if ui.add_sized([160.0, 32.0], egui::Button::new("Join a game")).clicked() {
-                        if self.join_id.trim().is_empty() {
+                        if id_trim.is_empty() {
                             self.paste_hint = true;
+                        } else if !id_ok {
+                            self.paste_hint = false;
                         } else {
                             self.paste_hint = false;
                             self.app.send_cmd(Cmd::Join { endpoint: self.join_id.clone() });
@@ -291,19 +309,31 @@ impl Gui {
                 .hint_text("Type a message and press Enter")
                 .desired_width(f32::INFINITY),
         );
-        let send_now = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (send_now || ui.button("Send").clicked()) && !self.chat_input.trim().is_empty() {
+        // BUG-06: lost_focus() && Enter is racy in egui (the focus loss can
+        // land a frame late, so Enter sometimes does nothing). Check the key
+        // while the field still has focus, then consume it.
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let send_now = (enter && resp.has_focus()) || ui.button("Send").clicked();
+        if send_now && !self.chat_input.trim().is_empty() {
             self.app.send_cmd(Cmd::SendChat(self.chat_input.clone()));
             self.chat_input.clear();
         }
+        if enter {
+            // Keep the field focused so the next message does not need a click.
+            resp.request_focus();
+        }
         ui.horizontal(|ui| {
-            if ui.button("Leave session").clicked() { self.app.send_cmd(Cmd::Stop); }
+            // BUG-05: a single teardown action. "Back" duplicated "Leave session"
+            // and gave the impression you could return home without ending it.
+            if ui.add_sized([160.0, 32.0],
+                    egui::Button::new("Leave session & return home")).clicked() {
+                self.app.send_cmd(Cmd::Stop);
+            }
             if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
-            if ui.button("Open logs").clicked() {
+            if ui.button("Open logs folder").clicked() {
                 let p = s.log_path.clone();
                 let _ = std::process::Command::new("explorer").arg(p).spawn();
             }
-            if ui.button("Back").clicked() { self.app.send_cmd(Cmd::Stop); }
         });
         if let Some(err) = &s.error {
             ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("Warning: {err}"));

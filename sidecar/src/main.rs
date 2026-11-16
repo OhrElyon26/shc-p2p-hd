@@ -81,6 +81,10 @@ fn main() -> Result<()> {
             if let Some(s) = socks.first() {
                 println!("port={}", s.port());
             }
+            // stdout is a pipe when driven by a test harness, which makes it
+            // block-buffered; flush so the parent sees these immediately.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
             tokio::signal::ctrl_c().await.ok();
             application.send_cmd(app::Cmd::Stop);
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.close()).await;
