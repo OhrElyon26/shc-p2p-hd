@@ -826,27 +826,37 @@ impl App {
     // Quality
     // -----------------------------------------------------------------------
     async fn quality_loop(self: Arc<Self>, idx: u32, conn: iroh::endpoint::Connection, ep: u64) {
+        // P0: ping on its own ~1s timer, smoothed with a rolling average.
+        let mut hist: Vec<u16> = Vec::with_capacity(5);
         while self.epoch() == ep && conn.close_reason().is_none() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             if self.epoch() != ep { break; }
-            let (mut direct, mut rtt) = (false, 0u16);
+            let (mut direct, mut raw) = (false, 0u16);
             for p in conn.paths().iter() {
                 if p.is_ip() && p.is_selected() {
                     direct = true;
-                    rtt = p.rtt().as_millis().min(u16::MAX as u128) as u16;
+                    raw = p.rtt().as_millis().min(u16::MAX as u128) as u16;
                 }
             }
+            // Rolling average over the last 5 samples.
+            if raw > 0 { hist.push(raw); }
+            if hist.len() > 5 { hist.remove(0); }
+            let smooth: u16 = if hist.is_empty() {
+                0
+            } else {
+                (hist.iter().map(|&v| v as u32).sum::<u32>() as u64 / hist.len() as u64) as u16
+            };
             let q = if direct { Quality::Direct } else { Quality::Relayed };
             if self.is_hosting() {
-                if let Some(p) = self.peers.lock().await.get_mut(&idx) { p.quality = q; p.rtt_ms = rtt; }
+                if let Some(p) = self.peers.lock().await.get_mut(&idx) { p.quality = q; p.rtt_ms = smooth; }
                 self.rebuild_peers().await;
             } else {
                 self.set_state(|s| {
-                    s.quality = q; s.rtt_ms = rtt;
-                    for p in s.peers.iter_mut() { p.quality = q; p.rtt_ms = rtt; }
+                    s.quality = q; s.rtt_ms = smooth;
+                    for p in s.peers.iter_mut() { p.quality = q; p.rtt_ms = smooth; }
                 });
             }
-            self.send_dll(scdp::quality(idx, direct, rtt)).await;
+            self.send_dll(scdp::quality(idx, direct, smooth)).await;
         }
     }
 

@@ -1,6 +1,6 @@
 ﻿[package]
 name = "shc-p2p"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 rust-version = "1.91"
 description = "SHC-P2P: portable peer-to-peer transport and GUI for Stronghold Crusader HD multiplayer"
@@ -26,6 +26,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
 
 
 

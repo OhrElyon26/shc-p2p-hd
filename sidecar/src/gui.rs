@@ -39,18 +39,20 @@ impl eframe::App for Gui {
             ui.horizontal(|ui| {
                 ui.heading("SHC-P2P");
                 ui.separator();
+                // Connection quality: Direct / Relayed / "not connected".
                 let (q, color) = match s.quality {
                     Quality::Direct => ("Direct", egui::Color32::from_rgb(46, 160, 67)),
                     Quality::Relayed => ("Relayed", egui::Color32::from_rgb(210, 153, 34)),
-                    Quality::Unknown => ("unknown", egui::Color32::GRAY),
+                    Quality::Unknown => ("not connected", egui::Color32::GRAY),
                 };
-                ui.colored_label(color, format!("* {q}"));
+                ui.colored_label(color, format!("quality: {q}"));
                 if s.rtt_ms > 0 { ui.label(format!("{} ms", s.rtt_ms)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Relay reachability: online to the relay, else not.
                     if s.relay_online {
-                        ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "online");
+                        ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "relay: online");
                     } else {
-                        ui.colored_label(egui::Color32::GRAY, "starting...");
+                        ui.colored_label(egui::Color32::GRAY, "relay: connecting...");
                     }
                 });
             });
