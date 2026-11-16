@@ -1,8 +1,47 @@
-# SHC-P2P v1.0.7 - release notes
+# SHC-P2P v1.1.0 - release notes
 
-**Date:** 2026-11-15
+**Date:** 2026-11-16
 **License:** MIT
-**Baseline:** v1.0.6 (2026-11-15).
+**Baseline:** v1.0.9 (2026-11-15).
+
+## v1.1.0 - all P0 TODO items complete
+
+Chat (P0 #5):
+
+- Text chat in the launcher, host-to-all (joiners also reach every other peer).
+- Message list with UTC timestamps, sender names, capped at 200 lines.
+- Unread badge while the session screen is not open.
+- Rate limit 5 lines / 2 s per sender.
+- Length cap 500 chars, with a notice when truncated.
+- Mute per player (local only; muted sender shown italic).
+- New `F_CHAT` peer frame; `T_CHAT` SCDP type mirrored into `dplayx.log`.
+
+Game version (P0 #6):
+
+- Version exchanged in `HELLO`, host version in `WELCOME`.
+- Player grid shows Player / Version / Connection / RTT.
+- Version mismatch against the host is red with an explanatory tooltip.
+
+Privacy, host-leave, ping and top bar were completed in v1.0.5-v1.0.9 and are
+unchanged here.
+
+## Verification
+
+- `cargo check`: 0 warnings.
+- `cargo test`: 11/11 (2 new chat tests: payload round-trip, empty/Unicode).
+- `cargo build --release`: x86 Finished, x64 Finished.
+- Contract harness: 31/31.
+- Bridge test (real DLL <-> real sidecar): 37/37.
+- E2E over real iroh: E2E OK (join, T_LIST, datagram + guaranteed DATA,
+  quality, Leave -> SESSIONLOST).
+- Sizes: DLL 152,064 B (148.5 KiB); x86 10,101,760 B (9.6 MiB);
+  x64 12,267,520 B (11.7 MiB).
+
+## Still open
+
+Hardware verification only: retail-game Host/Join/match, the Win10/Win11 VM
+matrix, and the two-machine LAN test. All P0 TODO items are implemented and
+gate-verified.
 
 **Artifacts:** `dplayx.dll` (PE32 x86), `shc-p2p.exe` (x86), `shc-p2p-x64.exe`,
 `contract_test.exe`, `README.md`, `LICENSE`, `SHA256SUMS.txt`.

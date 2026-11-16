@@ -1,4 +1,4 @@
-﻿//! SHC-P2P sidecar entry point.
+//! SHC-P2P sidecar entry point.
 //!
 //!   shc-p2p.exe            GUI (default)
 //!   shc-p2p.exe --headless  bridge/transport only (used by tests and debugging)
@@ -7,13 +7,12 @@ mod app;
 mod gui;
 mod scdp;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 
 use app::App;

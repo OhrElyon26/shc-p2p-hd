@@ -12,6 +12,7 @@ pub struct Gui {
     paste_hint: bool,
     display_name: String,
     first_run_name: bool,
+    chat_input: String,
 }
 
 impl Gui {
@@ -20,8 +21,11 @@ impl Gui {
         let display_name = app.local_name_display();
         let first_run_name = display_name.starts_with("Player-");
         Self { app, join_id: String::new(), session_name: "Stronghold Crusader".into(), lan,
-               copied_at: None, paste_hint: false, display_name, first_run_name }
+               copied_at: None, paste_hint: false, display_name, first_run_name,
+               chat_input: String::new(),
+        }
     }
+
     fn save_name(&mut self) {
         let name = self.display_name.trim().to_string();
         if name.is_empty() { return; }
@@ -35,7 +39,7 @@ impl eframe::App for Gui {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         let s = self.app.snapshot();
 
-        egui::Panel::top("top").show_inside(ui, |ui| {
+        egui::Panel::top("top").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("SHC-P2P");
                 ui.separator();
@@ -58,7 +62,7 @@ impl eframe::App for Gui {
             });
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             match s.role {
                 Role::Idle => self.home(ui, &s),
                 _ => self.session(ui, &s),
@@ -193,6 +197,8 @@ impl Gui {
     }
 
     fn session(&mut self, ui: &mut egui::Ui, s: &crate::app::AppState) {
+        // Viewing the session screen clears the unread badge (messages are visible).
+        self.app.clear_chat_unread();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.heading(if s.role == Role::Host { "Hosting" } else { "In a session" });
@@ -234,6 +240,56 @@ impl Gui {
             });
         }
         ui.add_space(12.0);
+        // P0 #5: lobby chat. Visible while the session is open (game running).
+        ui.separator();
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Chat").strong());
+            if s.chat_unread > 0 {
+                ui.label(egui::RichText::new(format!("({} unread)", s.chat_unread))
+                    .color(egui::Color32::from_rgb(210, 153, 34)));
+            }
+            if !s.chat_muted.is_empty() {
+                ui.weak(format!("muted: {}", s.chat_muted.len()));
+            }
+            // Mute/unmute per player (local only).
+            if !s.peers.is_empty() {
+                ui.menu_button("Mute", |ui| {
+                    for p in &s.peers {
+                        let muted = s.chat_muted.contains(&p.index);
+                        let label = format!("#{} {}", p.index + 1, p.name);
+                        if ui.selectable_label(muted, label).clicked() {
+                            self.app.send_cmd(Cmd::ToggleMute(p.index));
+                        }
+                    }
+                });
+            }
+        });
+        egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
+            if s.chat.is_empty() {
+                ui.weak("No messages yet.");
+            }            for line in &s.chat {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(hhmmss(line.ts_ms)).weak().monospace());
+                    if s.chat_muted.contains(&line.from) {
+                        ui.label(egui::RichText::new(format!("{}:", line.name)).italics());
+                    } else {
+                        ui.label(egui::RichText::new(format!("{}:", line.name)).strong());
+                    }
+                    ui.label(&line.text);
+                });
+            }
+        });
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.chat_input)
+                .hint_text("Type a message and press Enter")
+                .desired_width(f32::INFINITY),
+        );
+        let send_now = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (send_now || ui.button("Send").clicked()) && !self.chat_input.trim().is_empty() {
+            self.app.send_cmd(Cmd::SendChat(self.chat_input.clone()));
+            self.chat_input.clear();
+        }
         ui.horizontal(|ui| {
             if ui.button("Leave session").clicked() { self.app.send_cmd(Cmd::Stop); }
             if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
@@ -257,6 +313,12 @@ impl Gui {
             "If the connection is Relayed, latency is a little higher but the game still works. \
              It switches to Direct automatically when your networks allow it.").small());
     }
+}
+
+/// Render an epoch-milliseconds timestamp as `HH:MM:SS` (UTC).
+fn hhmmss(ts_ms: u64) -> String {
+    let day = (ts_ms / 1000) % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
 
 pub fn run(app: Arc<App>) -> eframe::Result<()> {

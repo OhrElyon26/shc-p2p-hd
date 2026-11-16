@@ -32,6 +32,8 @@ pub const T_BYE: u8 = 13;
 pub const T_PLAYER_NAME: u8 = 16;
 pub const T_LIST: u8 = 17;
 pub const T_SESSIONLOST: u8 = 18;
+/// Lobby text chat, DLL <-> sidecar. Payload: u32 sender_dpid, str16 name, str16 text.
+pub const T_CHAT: u8 = 19;
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -101,6 +103,7 @@ pub struct Rd<'a> {
     pub off: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> Rd<'a> {
     pub fn new(p: &'a [u8]) -> Self { Self { p, off: 0 } }
     pub fn u8(&mut self) -> Option<u8> {
@@ -196,6 +199,13 @@ pub fn error(code: u32, text: &str) -> Message {
     Message::new(T_ERROR, b.0)
 }
 
+/// Lobby chat: u32 sender DPID, str16 sender name, str16 text.
+pub fn chat(sender_dpid: u32, sender_name: &str, text: &str) -> Message {
+    let mut b = Buf::default();
+    b.u32(sender_dpid).str16(sender_name).str16(text);
+    Message::new(T_CHAT, b.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +253,27 @@ mod tests {
         assert_eq!(r.u32(), Some(1));
         assert_eq!(r.str16().as_deref(), Some("Bob"));
         assert_eq!(r.str16().as_deref(), Some("Castle"));
+    }
+
+    #[test]
+    fn chat_payload_roundtrips() {
+        let m = chat(2, "Bob", "hello there");
+        assert_eq!(m.ty, T_CHAT);
+        let mut r = Rd::new(&m.payload);
+        assert_eq!(r.u32(), Some(2));
+        assert_eq!(r.str16().as_deref(), Some("Bob"));
+        assert_eq!(r.str16().as_deref(), Some("hello there"));
+    }
+
+    #[test]
+    fn chat_handles_empty_text_and_unicode() {
+        let m = chat(0, "Host", "");
+        assert_eq!(m.ty, T_CHAT);
+        let m2 = chat(1, "Zo\u{eb}", "caf\u{e9}!");
+        let mut r = Rd::new(&m2.payload);
+        assert_eq!(r.u32(), Some(1));
+        assert_eq!(r.str16().as_deref(), Some("Zo\u{eb}"));
+        assert_eq!(r.str16().as_deref(), Some("caf\u{e9}!"));
     }
 }
 

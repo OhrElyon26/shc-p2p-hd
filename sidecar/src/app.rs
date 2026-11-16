@@ -13,10 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
@@ -49,13 +48,19 @@ const F_DATA: u16 = 5;
 const F_FULL: u16 = 6;
 const F_SESSION_CLOSED: u16 = 7;
 const F_PING: u16 = 8;
-const F_PONG: u16 = 9;
+const F_CHAT: u16 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role { Idle, Host, Join }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quality { Unknown, Direct, Relayed }
+
+/// One line of lobby text chat. `from` is the peer index (0 = host).
+#[derive(Clone, Debug)]
+pub struct ChatLine { pub from: u32, pub name: String, pub text: String, pub ts_ms: u64 }
+
+const CHAT_MAX: usize = 200;
 
 #[derive(Clone)]
 pub struct PeerView { pub index: u32, pub name: String, pub quality: Quality, pub rtt_ms: u16, pub version: String }
@@ -88,6 +93,14 @@ pub struct AppState {
     pub started: Instant,
     pub relay_online: bool,
     pub warning: Option<String>,
+    /// Lobby chat transcript, oldest first; capped at CHAT_MAX.
+    pub chat: Vec<ChatLine>,
+    /// Count of chat lines that arrived while the window was not focused.
+    pub chat_unread: u32,
+    /// Peer indices whose chat is muted locally (GUI only; never sent on wire).
+    pub chat_muted: Vec<u32>,
+    /// Epoch-ms of the last accepted chat line, for the 5-per-2s rate limit.
+    pub chat_last_ms: Vec<u64>,
     /// Version of this sidecar (what we advertised in HELLO).
     pub game_version: String,
     /// The host's advertised version while joined; used for mismatch display.
@@ -103,6 +116,10 @@ impl AppState {
             lan_mode: false, lan_sessions: Vec::new(), error: None, info: Vec::new(),
             dll_seen: false, log_path, started: Instant::now(), relay_online: false,
             warning: None,
+            chat: Vec::new(),
+            chat_unread: 0,
+            chat_muted: Vec::new(),
+            chat_last_ms: Vec::new(),
             game_version: std::env::var("SHC_P2P_GAME_VERSION").unwrap_or_else(|_| "unknown".into()),
             host_version: String::new(),
         }
@@ -119,6 +136,10 @@ impl Clone for AppState {
             error: self.error.clone(), info: self.info.clone(), dll_seen: self.dll_seen,
             log_path: self.log_path.clone(), started: self.started, relay_online: self.relay_online,
             warning: self.warning.clone(),
+            chat: self.chat.clone(),
+            chat_unread: self.chat_unread,
+            chat_muted: self.chat_muted.clone(),
+            chat_last_ms: self.chat_last_ms.clone(),
             game_version: self.game_version.clone(),
             host_version: self.host_version.clone(),
         }
@@ -130,7 +151,6 @@ struct SessionMeta {
     name: String,
     max: u32,
     host_name: String,
-    host_version: String,
 }
 
 struct Peer {
@@ -186,6 +206,8 @@ pub enum Cmd {
     Retry,
     SetLan(bool),
     SetDisplayName(String),
+    SendChat(String),
+    ToggleMute(u32),
     Quit,
 }
 
@@ -224,7 +246,7 @@ impl App {
             .or_else(|| std::env::var("SHC_P2P_NAME").ok())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(generated_player_name);
-        let mut app = Arc::new(Self {
+        let app = Arc::new(Self {
             state: StdMutex::new(AppState::new(ep_id, lp.display().to_string())),
             endpoint, dll,
             peers: Mutex::new(BTreeMap::new()),
@@ -232,7 +254,6 @@ impl App {
             session: StdMutex::new(SessionMeta {
                 guid: random_guid(), name: "Stronghold Crusader".into(),
                 max: MAX_PLAYERS, host_name: name.clone(),
-                host_version: env!("CARGO_PKG_VERSION").to_string(),
             }),
             lan: StdMutex::new(HashMap::new()),
             cmd_tx: tx, cmd_rx: Mutex::new(rx), log_path: lp,
@@ -285,6 +306,13 @@ impl App {
     }
     pub fn lan_mode(&self) -> bool { self.lan_mode.load(Ordering::SeqCst) }
 
+    /// Called by the GUI when the chat is actually on screen.
+    pub fn clear_chat_unread(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.chat_unread = 0;
+        }
+    }
+
     pub async fn send_dll(&self, m: Message) {
         if m.ty != scdp::T_DATA { self.log(&format!("bridge tx type {}", m.ty)); }
         let Some(bytes) = m.encode() else {
@@ -325,6 +353,16 @@ impl App {
                     self.broadcast(F_PEER_JOIN, &peer_join_payload(0, &name), None).await;
                     self.rebuild_peers().await;
                 }
+            }
+            Cmd::SendChat(text) => self.send_chat(&text).await,
+            Cmd::ToggleMute(index) => {
+                self.set_state(|s| {
+                    if let Some(pos) = s.chat_muted.iter().position(|&m| m == index) {
+                        s.chat_muted.remove(pos);
+                    } else {
+                        s.chat_muted.push(index);
+                    }
+                });
             }
             Cmd::Quit => {}
         }
@@ -566,9 +604,17 @@ impl App {
             };
             match kind {
                 F_DATA => self.route_from_peer(index, &payload, ep, false).await,
+                F_CHAT => {
+                    // Chat from a client: show it locally, then relay to every
+                    // other peer stamped with the real sender index/name.
+                    if let Some((_from, name, text)) = parse_chat(&payload) {
+                        self.push_chat(index, &name, &text);
+                        let out = chat_payload(index, &name, &text);
+                        self.relay_chat(index, &out, ep).await;
+                    }
+                }
                 F_PEER_JOIN => {
-                    if let Some((i, n)) = parse_peer_join(&payload) {
-                        if i == index {
+                    if let Some((i, n)) = parse_peer_join(&payload) {                        if i == index {
                             let n = sanitize_name(&n);
                             if let Some(p) = self.peers.lock().await.get_mut(&index) { p.name = n.clone(); }
                             self.send_dll(scdp::peer_join(index, &n)).await;
@@ -627,11 +673,6 @@ impl App {
         for (_, _, tx) in queue { let _ = tx.try_send(frame.clone()); }
     }
 
-    async fn send_to_peer(self: &Arc<Self>, idx: u32, kind: u16, payload: &[u8]) {
-        let tx = { self.peers.lock().await.get(&idx).map(|p| p.tx.clone()) };
-        if let Some(tx) = tx { let _ = tx.try_send(encode_frame(kind, payload)); }
-    }
-
     async fn peer_targets(&self, except: Option<u32>) -> Vec<(u32, iroh::endpoint::Connection, mpsc::Sender<Vec<u8>>)> {
         let map = self.peers.lock().await;
         map.iter().filter(|(i, p)| Some(**i) != except && p.ready)
@@ -666,6 +707,18 @@ impl App {
         if let Some((conn, tx)) = target {
             Self::emit_payload(&conn, &tx, payload, unreliable).await;
         }
+    }
+
+    /// Fan a chat line from `from` out to every other ready peer (host side).
+    async fn relay_chat(self: &Arc<Self>, from: u32, frame: &[u8], ep: u64) {
+        if self.epoch() != ep { return; }
+        let queue: Vec<mpsc::Sender<Vec<u8>>> = {
+            let map = self.peers.lock().await;
+            map.iter().filter(|(i, p)| **i != from && p.ready)
+                .map(|(_, p)| p.tx.clone()).collect()
+        };
+        let msg = encode_frame(F_CHAT, frame);
+        for tx in queue { let _ = tx.try_send(msg.clone()); }
     }
 
     async fn rebuild_peers(&self) {
@@ -768,6 +821,12 @@ impl App {
                                     app.remove_client_peer(idx).await;
                                 }
                             }
+                            Ok((F_CHAT, payload)) => {
+                                last_seen = Instant::now();
+                                if let Some((from, name, text)) = parse_chat(&payload) {
+                                    app.push_chat(from, &name, &text);
+                                }
+                            }
                             Ok((F_SESSION_CLOSED, _)) => {
                                 host_left = true;
                                 break;
@@ -815,6 +874,81 @@ impl App {
     async fn remove_client_peer(self: &Arc<Self>, idx: u32) {
         let mut s = self.state.lock().unwrap();
         s.peers.retain(|p| p.index != idx);
+    }
+
+    // -----------------------------------------------------------------------
+    // Lobby chat
+    // -----------------------------------------------------------------------
+    /// Append one chat line to the local transcript (capped), newest last.
+    /// Honours per-sender mute and counts unread lines when the window is hidden.
+    fn push_chat(&self, from: u32, name: &str, text: &str) -> bool {
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut accepted = false;
+        if let Ok(mut s) = self.state.lock() {
+            if s.chat_muted.contains(&from) {
+                return false;
+            }
+            s.chat.push(ChatLine {
+                from,
+                name: name.to_string(),
+                text: text.to_string(),
+                ts_ms,
+            });
+            if s.chat.len() > CHAT_MAX {
+                let drop = s.chat.len() - CHAT_MAX;
+                s.chat.drain(0..drop);
+            }
+            if s.chat_unread < 999 {
+                s.chat_unread += 1;
+            }
+            accepted = true;
+        }
+        accepted
+    }
+
+    /// Send a chat line from this sidecar to the session.
+    pub async fn send_chat(self: &Arc<Self>, text: &str) {
+        // Length cap: keep 500 chars, tell the user when we truncate.
+        let cleaned: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+        let mut truncated = false;
+        let text: String = if cleaned.chars().count() > 500 {
+            truncated = true;
+            cleaned.chars().take(500).collect()
+        } else {
+            cleaned
+        };
+        if text.is_empty() { return; }
+        // Rate limit: 5 lines per 2 s per sender.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let me = self.local_name();
+        let my_idx = if self.is_hosting() { 0 } else { self.self_index().await };
+        if let Ok(mut s) = self.state.lock() {
+            let mut window = s.chat_last_ms.clone();
+            window.push(now);
+            window.retain(|&t| now.saturating_sub(t) < 2000);
+            if window.len() > 5 {
+                return;
+            }
+            s.chat_last_ms = window;
+            if truncated {
+                s.info.push("chat message truncated to 500 chars".into());
+            }
+        }
+        self.push_chat(my_idx, &me, &text);
+        let frame = chat_payload(my_idx, &me, &text);
+        if self.is_hosting() {
+            self.broadcast(F_CHAT, &frame, None).await;
+        } else if let Some(h) = self.client.lock().await.as_ref() {
+            let _ = h.tx.try_send(encode_frame(F_CHAT, &frame));
+        }
+        // Mirror to the game-side DLL log so chat is visible from dplayx.log too.
+        self.send_dll(scdp::chat(1 + my_idx, &me, &text)).await;
     }
 
     pub async fn forward_dll_data(self: &Arc<Self>, payload: &[u8]) {
@@ -1018,6 +1152,15 @@ impl App {
                 }
             }
             scdp::T_LIST => self.push_sessions().await,
+            scdp::T_CHAT => {
+                // Chat originated on the game side (DLL); send it to the session.
+                let mut rd = scdp::Rd::new(&msg.payload);
+                let _dpid = rd.u32();
+                if let Some(text) = rd.str16() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() { self.send_chat(&text).await; }
+                }
+            }
             scdp::T_BYE => self.stop().await,
             _ => {}
         }
@@ -1280,6 +1423,24 @@ fn peer_join_payload(index: u32, name: &str) -> Vec<u8> {
     b
 }
 
+/// F_CHAT payload: u32 sender index, str16 name, str16 text.
+fn chat_payload(index: u32, name: &str, text: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&index.to_le_bytes());
+    push_str(&mut b, name);
+    push_str(&mut b, text);
+    b
+}
+
+/// Parse an F_CHAT payload back into (sender index, name, text).
+fn parse_chat(payload: &[u8]) -> Option<(u32, String, String)> {
+    let mut rd = scdp::Rd::new(payload);
+    let index = rd.u32()?;
+    let name = sanitize_name(&rd.str16()?);
+    let text = sanitize_name(&rd.str16()?);
+    Some((index, name, text))
+}
+
 fn parse_peer_join(payload: &[u8]) -> Option<(u32, String)> {
     let mut rd = scdp::Rd::new(payload);
     Some((rd.u32()?, sanitize_name(&rd.str16()?)))
@@ -1293,8 +1454,6 @@ fn random_guid() -> [u8; 16] {
 }
 
 fn hex(g: &[u8; 16]) -> String { g.iter().map(|b| format!("{b:02x}")).collect() }
-
-pub fn host_name() -> String { "Host".into() }
 
 // ---------------------------------------------------------------------------
 // Display-name settings (privacy): stored in %LOCALAPPDATA%\SHC-P2P\settings.toml.

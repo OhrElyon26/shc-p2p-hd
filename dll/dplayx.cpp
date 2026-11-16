@@ -71,6 +71,7 @@ enum ScdpType : uint8_t {
     kPlayerName = 16,
     kListSessions = 17,
     kSessionLost = 18,
+    kChat = 19,
 };
 
 // ---------------------------------------------------------------------------
@@ -725,6 +726,14 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
         o->lastQualityDirect = direct;
         o->lastRttMs = rtt;
         Log("bridge: quality idx=%u direct=%u rtt=%ums", idx, direct, rtt);
+        break;
+    }
+    case kChat: {
+        // Lobby chat relayed by the sidecar; logged for diagnostics only.
+        uint32_t sender = r.u32();
+        std::string cname = r.str16();
+        std::string text = r.str16();
+        Log("chat from %lu (%s): %s", (unsigned long)sender, cname.c_str(), text.c_str());
         break;
     }
     case kError: {
