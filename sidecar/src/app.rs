@@ -58,7 +58,7 @@ pub enum Role { Idle, Host, Join }
 pub enum Quality { Unknown, Direct, Relayed }
 
 #[derive(Clone)]
-pub struct PeerView { pub index: u32, pub name: String, pub quality: Quality, pub rtt_ms: u16 }
+pub struct PeerView { pub index: u32, pub name: String, pub quality: Quality, pub rtt_ms: u16, pub version: String }
 
 #[derive(Clone)]
 pub struct LanSession {
@@ -88,6 +88,10 @@ pub struct AppState {
     pub started: Instant,
     pub relay_online: bool,
     pub warning: Option<String>,
+    /// Version of this sidecar (what we advertised in HELLO).
+    pub game_version: String,
+    /// The host's advertised version while joined; used for mismatch display.
+    pub host_version: String,
 }
 
 impl AppState {
@@ -99,6 +103,8 @@ impl AppState {
             lan_mode: false, lan_sessions: Vec::new(), error: None, info: Vec::new(),
             dll_seen: false, log_path, started: Instant::now(), relay_online: false,
             warning: None,
+            game_version: std::env::var("SHC_P2P_GAME_VERSION").unwrap_or_else(|_| "unknown".into()),
+            host_version: String::new(),
         }
     }
 }
@@ -113,6 +119,8 @@ impl Clone for AppState {
             error: self.error.clone(), info: self.info.clone(), dll_seen: self.dll_seen,
             log_path: self.log_path.clone(), started: self.started, relay_online: self.relay_online,
             warning: self.warning.clone(),
+            game_version: self.game_version.clone(),
+            host_version: self.host_version.clone(),
         }
     }
 }
@@ -122,10 +130,12 @@ struct SessionMeta {
     name: String,
     max: u32,
     host_name: String,
+    host_version: String,
 }
 
 struct Peer {
     name: String,
+    version: String,
     tx: mpsc::Sender<Vec<u8>>,
     conn: iroh::endpoint::Connection,
     quality: Quality,
@@ -222,6 +232,7 @@ impl App {
             session: StdMutex::new(SessionMeta {
                 guid: random_guid(), name: "Stronghold Crusader".into(),
                 max: MAX_PLAYERS, host_name: name.clone(),
+                host_version: env!("CARGO_PKG_VERSION").to_string(),
             }),
             lan: StdMutex::new(HashMap::new()),
             cmd_tx: tx, cmd_rx: Mutex::new(rx), log_path: lp,
@@ -268,6 +279,10 @@ impl App {
     fn bump_epoch(&self) -> u64 { self.epoch.fetch_add(1, Ordering::SeqCst) + 1 }
     fn local_name(&self) -> String { self.local_name.lock().unwrap().clone() }
     pub fn local_name_display(&self) -> String { self.local_name() }
+    /// This sidecar's version, as advertised in HELLO and WELCOME.
+    pub fn local_version(&self) -> String {
+        self.state.lock().map(|s| s.game_version.clone()).unwrap_or_else(|_| "unknown".into())
+    }
     pub fn lan_mode(&self) -> bool { self.lan_mode.load(Ordering::SeqCst) }
 
     pub async fn send_dll(&self, m: Message) {
@@ -470,7 +485,8 @@ impl App {
         let (kind, payload) = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut recv))
             .await.map_err(|_| anyhow!("hello timeout"))??;
         if kind != F_HELLO { return Err(anyhow!("expected HELLO, got {kind}")); }
-        let name = sanitize_name(&parse_hello(&payload));
+        let (raw_name, peer_version) = parse_hello(&payload);
+        let name = sanitize_name(&raw_name);
 
         let max = self.session.lock().unwrap().max.clamp(2, MAX_PLAYERS);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
@@ -486,7 +502,7 @@ impl App {
                 map.iter().map(|(i, p)| (*i, p.name.clone())).collect();
             roster.push((0, self.local_name()));
             // Reserve and insert in the same critical section (N-05).
-            map.insert(idx, Peer { name: name.clone(), tx: tx.clone(), conn: conn.clone(),
+            map.insert(idx, Peer { name: name.clone(), version: peer_version.clone(), tx: tx.clone(), conn: conn.clone(),
                 quality: Quality::Unknown, rtt_ms: 0, ready: false });
             (idx, roster, self.session_guid(), self.session_name())
         };
@@ -495,6 +511,7 @@ impl App {
         welcome.extend_from_slice(&index.to_le_bytes());
         push_str(&mut welcome, &sess_name);
         welcome.extend_from_slice(&max.to_le_bytes());
+        push_str(&mut welcome, &self.local_version());
         welcome.extend_from_slice(&guid);
         welcome.extend_from_slice(&(roster.len() as u32).to_le_bytes());
         for (i, n) in &roster {
@@ -656,6 +673,7 @@ impl App {
             let map = self.peers.lock().await;
             map.iter().map(|(i, p)| PeerView {
                 index: *i, name: p.name.clone(), quality: p.quality, rtt_ms: p.rtt_ms,
+                version: p.version.clone(),
             }).collect()
         };
         self.set_state(|s| s.peers = views);
@@ -668,7 +686,7 @@ impl App {
         let conn = tokio::time::timeout(Duration::from_secs(30), self.endpoint.connect(addr, ALPN))
             .await.map_err(|_| anyhow!("timed out connecting"))??;
         let (mut send, mut recv) = conn.open_bi().await?;
-        write_frame(&mut send, F_HELLO, &hello_payload(&self.local_name())).await?;
+        write_frame(&mut send, F_HELLO, &hello_payload(&self.local_name(), env!("CARGO_PKG_VERSION"))).await?;
         let (kind, payload) = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut recv))
             .await.map_err(|_| anyhow!("no reply from host"))??;
         if kind == F_FULL { let _ = conn.close(0u32.into(), b"full"); return Err(anyhow!("session full")); }
@@ -692,12 +710,13 @@ impl App {
 
         let mut views = Vec::new();
         for (i, n) in &w.peers {
-            views.push(PeerView { index: *i, name: n.clone(), quality: Quality::Unknown, rtt_ms: 0 });
+            views.push(PeerView { index: *i, name: n.clone(), quality: Quality::Unknown, rtt_ms: 0, version: String::new() });
         }
         self.set_state(|s| {
             s.role = Role::Join; s.self_index = w.index;
             s.status = format!("Joined '{}'", w.session_name); s.error = None; s.warning = None;
             s.session_name = w.session_name.clone(); s.peers = views;
+            s.host_version = w.host_version.clone();
         });
         let peers: Vec<(u32, String)> = w.peers.clone();
         self.send_dll(scdp::joined_max(0, w.index, &peers, &w.session_name, w.max)).await;
@@ -788,7 +807,7 @@ impl App {
         if let Some(p) = s.peers.iter_mut().find(|p| p.index == idx) {
             p.name = name.to_string();
         } else {
-            s.peers.push(PeerView { index: idx, name: name.into(), quality: Quality::Unknown, rtt_ms: 0 });
+            s.peers.push(PeerView { index: idx, name: name.into(), quality: Quality::Unknown, rtt_ms: 0, version: String::new() });
             s.peers.sort_by_key(|p| p.index);
         }
     }
@@ -1187,16 +1206,26 @@ async fn read_frame(r: &mut iroh::endpoint::RecvStream) -> Result<(u16, Vec<u8>)
     Ok((kind, payload))
 }
 
-fn hello_payload(name: &str) -> Vec<u8> { let mut b = Vec::new(); push_str(&mut b, name); b }
+// HELLO payload: str16(name) followed by str16(version). A legacy peer that
+// only sends the name yields an empty version.
+fn hello_payload(name: &str, version: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_str(&mut b, name);
+    push_str(&mut b, version);
+    b
+}
+
+fn parse_hello(payload: &[u8]) -> (String, String) {
+    let mut rd = scdp::Rd::new(payload);
+    let name = rd.str16().unwrap_or_else(|| "Player".into());
+    let version = rd.str16().unwrap_or_default();
+    (name, version)
+}
 
 fn push_str(b: &mut Vec<u8>, s: &str) {
     let n = s.len().min(u16::MAX as usize);
     b.extend_from_slice(&(n as u16).to_le_bytes());
     b.extend_from_slice(&s.as_bytes()[..n]);
-}
-
-fn parse_hello(payload: &[u8]) -> String {
-    scdp::Rd::new(payload).str16().unwrap_or_else(|| "Player".into())
 }
 
 fn sanitize_name(s: &str) -> String {
@@ -1222,13 +1251,15 @@ fn inner_to(payload: &[u8]) -> u32 {
     if payload.len() >= 8 { u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) } else { 0 }
 }
 
-struct Welcome { index: u32, session_name: String, guid: [u8; 16], max: u32, peers: Vec<(u32, String)> }
+
+struct Welcome { index: u32, session_name: String, guid: [u8; 16], max: u32, host_version: String, peers: Vec<(u32, String)> }
 
 fn parse_welcome(payload: &[u8]) -> Result<Welcome> {
     let mut rd = scdp::Rd::new(payload);
     let index = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?;
     let session_name = sanitize_session(&rd.str16().ok_or_else(|| anyhow!("short WELCOME"))?);
     let max = rd.u32().ok_or_else(|| anyhow!("short WELCOME"))?.clamp(2, MAX_PLAYERS);
+    let host_version = rd.str16().unwrap_or_default();
     let mut guid = [0u8; 16];
     let g = rd.p.get(rd.off..rd.off + 16).ok_or_else(|| anyhow!("short WELCOME"))?;
     guid.copy_from_slice(g); rd.off += 16;
@@ -1239,7 +1270,7 @@ fn parse_welcome(payload: &[u8]) -> Result<Welcome> {
         let n = sanitize_name(&rd.str16().ok_or_else(|| anyhow!("short WELCOME"))?);
         peers.push((i, n));
     }
-    Ok(Welcome { index, session_name, guid, max, peers })
+    Ok(Welcome { index, session_name, guid, max, host_version, peers })
 }
 
 fn peer_join_payload(index: u32, name: &str) -> Vec<u8> {

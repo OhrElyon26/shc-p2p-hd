@@ -205,19 +205,30 @@ impl Gui {
         if s.peers.is_empty() {
             ui.label("Waiting for players...");
         } else {
-            egui::Grid::new("peers").striped(true).min_col_width(90.0).show(ui, |ui| {
+            egui::Grid::new("peers").striped(true).min_col_width(80.0).show(ui, |ui| {
                 ui.label(egui::RichText::new("Player").strong());
+                ui.label(egui::RichText::new("Version").strong());
                 ui.label(egui::RichText::new("Connection").strong());
                 ui.label(egui::RichText::new("RTT").strong());
                 ui.end_row();
                 for p in &s.peers {
                     ui.label(format!("#{} {}", p.index + 1, p.name));
+                    // P0 #6: peer version; red when it differs from the host.
+                    if p.version.is_empty() {
+                        ui.weak("?");
+                    } else if !s.host_version.is_empty() && p.version != s.host_version {
+                        ui.colored_label(egui::Color32::from_rgb(220, 83, 83), &p.version)
+                            .on_hover_text(format!("Version mismatch: host is {} - players on different versions may desync", s.host_version));
+                    } else {
+                        ui.label(&p.version);
+                    }
                     match p.quality {
                         Quality::Direct => ui.colored_label(egui::Color32::from_rgb(46, 160, 67), "Direct"),
                         Quality::Relayed => ui.colored_label(egui::Color32::from_rgb(210, 153, 34), "Relayed"),
                         Quality::Unknown => ui.label("unknown"),
                     };
-                    if p.rtt_ms > 0 { ui.label(format!("{} ms", p.rtt_ms)); } else { ui.label(""); }
+                    // P0 #3: "--" until the first latency sample arrives.
+                    if p.rtt_ms > 0 { ui.label(format!("{} ms", p.rtt_ms)); } else { ui.label("--"); }
                     ui.end_row();
                 }
             });
