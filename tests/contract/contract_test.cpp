@@ -297,6 +297,39 @@ int main(int argc, char** argv) {
           "GetSessionDesc reports required size (got %08lx, %lu)", (unsigned long)hr,
           (unsigned long)sessSize);
 
+    // v1.1.6 BUG-3: GetSessionDesc used to write the descriptor and the name
+    // through the caller's pointer with two raw memcpys. Only the reporting
+    // (NULL buffer) path was ever exercised, so a bad copy-out could not show
+    // up here. Fill the real buffer and prove both halves land.
+    {
+        std::vector<unsigned char> buf(sessSize + 128, 0xCC);
+        DWORD got = (DWORD)buf.size();
+        hr = ((FnSessionDesc)vt[22])(dp, buf.data(), &got);
+        LPCDPSESSIONDESC2 sd = (LPCDPSESSIONDESC2)buf.data();
+        bool hdrOk = hr == S_OK && sd->dwSize == sizeof(DPSESSIONDESC2) &&
+                     sd->dwMaxPlayers >= 2 && sd->dwMaxPlayers <= 8;
+        // The name pointer must point inside the buffer we supplied.
+        const unsigned char* p = (const unsigned char*)sd->lpszSessionNameA;
+        bool nameInBuf = p && p >= buf.data() && p < buf.data() + buf.size() &&
+                         sd->lpszSessionNameA[0] != '\0';
+        CHECK(hdrOk, "GetSessionDesc fills the descriptor (hr=%08lx, max=%lu) (BUG-3)",
+              (unsigned long)hr, (unsigned long)sd->dwMaxPlayers);
+        CHECK(nameInBuf, "GetSessionDesc copies the name into the caller buffer (BUG-3)");
+        CHECK(sd->lpszPasswordA == nullptr, "GetSessionDesc leaves the password null");
+    }
+
+    // v1.1.6 BUG-3: a short buffer must be refused, not overrun.
+    {
+        // NB: don't name this `small` - rpcndr.h defines `small` as a macro
+        // (`#define small char`) and the declaration expands to `char char[]`.
+        unsigned char tinyBuf[sizeof(DPSESSIONDESC2) + 1] = {0};
+        DWORD tinySize = sizeof(tinyBuf);
+        hr = ((FnSessionDesc)vt[22])(dp, tinyBuf, &tinySize);
+        CHECK(hr == DPERR_BUFFERTOOSMALL && tinySize > sizeof(tinyBuf),
+              "GetSessionDesc refuses an undersized buffer (got %08lx) (BUG-3)",
+              (unsigned long)hr);
+    }
+
     DWORD s2 = 8;
     hr = ((FnEnumSessions)vt[13])(dp, nullptr, 0, nullptr, nullptr, 0);
     CHECK(hr == DPERR_INVALIDPARAM, "EnumSessions(NULL callback) is rejected cleanly");

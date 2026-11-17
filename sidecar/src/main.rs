@@ -94,10 +94,14 @@ fn main() -> Result<()> {
     // BUG-10: Stop has to finish broadcasting F_SESSION_CLOSED before the
     // endpoint closes, otherwise the close wins the race and every peer waits
     // out the full 6 s heartbeat timeout instead of seeing a clean shutdown.
-    rt.block_on(async {
-        application.send_cmd(app::Cmd::Stop);
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    });
+    //
+    // v1.1.6: wait for the actual flush instead of a fixed 300 ms guess. The
+    // old sleep was simultaneously too short (slow peer queue -> the close
+    // still won) and too long (idle exit always paid it). The timeout is only
+    // a backstop for a wedged command loop.
+    let ack = application.stop_notifier();
+    application.send_cmd(app::Cmd::Stop);
+    let _ = rt.block_on(tokio::time::timeout(std::time::Duration::from_secs(2), ack));
     let _ = application.send_cmd(app::Cmd::Quit);
     rt.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.close()).await;

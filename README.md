@@ -90,7 +90,7 @@ Requirements: Visual Studio 2022 Build Tools (C++ x86), Rust 1.91+ with the
 `i686-pc-windows-msvc` and `x86_64-pc-windows-msvc` targets.
 
 ```powershell
-.\build.ps1 -Test        # DLL + harness + both sidecars, then run the offline checks (50 COM contract + 7 wire codec)
+.\build.ps1 -Test        # DLL + harness + both sidecars, then run the offline checks (54 COM contract + 7 wire codec)
 .\release.ps1            # dist/ + SHA256SUMS.txt
 ```
 

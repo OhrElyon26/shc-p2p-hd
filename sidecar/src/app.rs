@@ -240,6 +240,10 @@ pub struct App {
     pub bridge_in: u16,
     pub dll_port: u16,
     instance_guard: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+    /// v1.1.6: `stop()` fires this once F_SESSION_CLOSED has actually been
+    /// written and the peer connections are closed, so main.rs can wait on the
+    /// real flush instead of guessing with a fixed sleep.
+    stop_ack: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[derive(Debug)]
@@ -342,8 +346,13 @@ fn pe_file_version(path: &std::path::Path) -> Option<String> {
     let dir_off = opt.checked_add(0x70)?;
     let res_rva = u32::from_le_bytes(data.get(dir_off..dir_off + 4)?.try_into().ok()?) as usize;
     if res_rva == 0 { return None; }
-    if res_rva >= data.len() { return None; }
+    // v1.1.6 BUG-1: res_rva is a Relative Virtual Address, not a file offset.
+    // Comparing it against data.len() rejects any image whose .rsrc VA is above
+    // the on-disk size (SectionAlignment > FileAlignment, or trailing .bss),
+    // and rejected this crate's own test fixture. Bounds-check the *mapped*
+    // offset after the section walk instead.
     let sections = opt + 0xE0;
+    data.get(sections..sections + nsec * 40)?;
     let mut image = res_rva;
     for i in 0..nsec {
         let s = sections + i * 40;
@@ -352,6 +361,9 @@ fn pe_file_version(path: &std::path::Path) -> Option<String> {
         let raw = u32::from_le_bytes(data.get(s + 20..s + 24)?.try_into().ok()?) as usize;
         if res_rva >= va && res_rva < va + sz { image = raw + (res_rva - va); break; }
     }
+    // v1.1.6 BUG-1: now that the RVA is mapped, this is the check that can
+    // actually fail on a truncated image.
+    if image >= data.len() { return None; }
     // VS_FIXEDFILEINFO signature 0xFEEF04BD sits after the version resource header.
     for i in image..data.len().saturating_sub(4) {
         if data.get(i..i + 4)? == [0xBD, 0x04, 0xEF, 0xFE] {
@@ -438,6 +450,7 @@ impl App {
             bridge_in: env_port("SHC_P2P_BRIDGE_IN", BRIDGE_IN),
             dll_port: env_port("SHC_P2P_DLL_PORT", DLL_PORT),
             instance_guard: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            stop_ack: StdMutex::new(None),
         });
         // Single-instance lock via a NAMED kernel mutex (BUG-01): an unnamed
         // mutex never returns ERROR_ALREADY_EXISTS, and the handle must be kept
@@ -524,7 +537,7 @@ impl App {
     }
 
     pub fn send_cmd(&self, cmd: Cmd) { let _ = self.cmd_tx.send(cmd); }
-    pub fn set_join_addrs(&self, v: Vec<std::net::SocketAddr>) { *self.join_addrs.lock().unwrap() = v; }
+    pub fn set_join_addrs(&self, v: Vec<std::net::SocketAddr>) { *Self::lock_or_recover(&self.join_addrs) = v; }
 
     // -----------------------------------------------------------------------
     // Commands
@@ -535,7 +548,7 @@ impl App {
             Cmd::Join { endpoint } => self.start_join_by_id(endpoint).await,
             Cmd::Stop => self.stop().await,
             Cmd::Retry => {
-                let target = self.pending_target.lock().unwrap().clone();
+                let target = Self::lock_or_recover(&self.pending_target).clone();
                 if let Some(t) = target { self.start_join_by_id(t).await; }
                 else { self.start_host(self.session_name(), MAX_PLAYERS).await; }
             }
@@ -575,7 +588,7 @@ impl App {
         let clean = if name.trim().is_empty() { "Stronghold Crusader".into() } else { name };
         let guid = random_guid();
         {
-            let mut s = self.session.lock().unwrap();
+            let mut s = Self::lock_or_recover(&self.session);
             s.name = clean.clone(); s.guid = guid; s.host_name = self.local_name();
             s.max = max_players.clamp(2, MAX_PLAYERS);
         }
@@ -600,7 +613,7 @@ impl App {
 
     async fn host_entry(self: &Arc<Self>, guid: &[u8; 16], name: &str) -> scdp::Buf {
         let players = self.peers.lock().await.values().filter(|p| p.ready).count() as u32 + 1;
-        let max = self.session.lock().unwrap().max;
+        let max = Self::lock_or_recover(&self.session).max;
         scdp::session_entry(guid, players, max,
             if self.lan_mode() { 1 } else { 0 }, name, &self.endpoint.id().to_string())
     }
@@ -617,12 +630,12 @@ impl App {
             seen = Some(guid);
         } else if let Some(h) = self.client.lock().await.as_ref() {
             let players = self.state.lock().map(|s| s.peers.len() as u32).unwrap_or(0) + 1;
-            let max = self.session.lock().unwrap().max;
+            let max = Self::lock_or_recover(&self.session).max;
             out.push(scdp::session_entry(&h.guid, players, max,
                 if self.lan_mode() { 1 } else { 0 }, &h.session, &h.host_id));
             seen = Some(h.guid);
         }
-        for e in self.lan.lock().unwrap().values() {
+        for e in Self::lock_or_recover(&self.lan).values() {
             if Some(e.session.guid) == seen { continue; }
             out.push(scdp::session_entry(&e.session.guid, e.session.players, e.session.max,
                 1, &e.session.name, &e.session.endpoint_id));
@@ -642,9 +655,9 @@ impl App {
             Ok(v) => v,
             Err(_) => { self.fail("That does not look like a valid endpoint ID."); return; }
         };
-        *self.pending_target.lock().unwrap() = Some(target.clone());
+        *Self::lock_or_recover(&self.pending_target) = Some(target.clone());
         let mut addr = EndpointAddr::new(id);
-        for a in self.join_addrs.lock().unwrap().iter() { addr = addr.with_ip_addr(*a); }
+        for a in Self::lock_or_recover(&self.join_addrs).iter() { addr = addr.with_ip_addr(*a); }
         self.set_state(|s| {
             s.role = Role::Join; s.status = format!("Connecting to {}...", short(&target));
             s.error = None; s.warning = None; s.quality = Quality::Unknown;
@@ -690,7 +703,7 @@ impl App {
             for p in peers.values() { let _ = p.conn.close(0u32.into(), b"leave"); }
             peers.clear();
         }
-        *self.pending_target.lock().unwrap() = None;
+        *Self::lock_or_recover(&self.pending_target) = None;
         self.set_state(|s| {
             s.role = Role::Idle; s.status = "Ready".into(); s.peers.clear();
             s.quality = Quality::Unknown; s.rtt_ms = 0; s.warning = None;
@@ -701,6 +714,20 @@ impl App {
         });
         self.send_dll(Message::new(scdp::T_BYE, vec![])).await;
         self.log("stopped");
+        // v1.1.6: F_SESSION_CLOSED is queued and every peer connection is
+        // closed by now. Release whoever is waiting so the endpoint can be
+        // dropped without either racing this flush or sleeping a fixed 300 ms.
+        if let Some(tx) = Self::lock_or_recover(&self.stop_ack).take() {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Ask `stop()` to notify us when the session-closed broadcast has flushed.
+    /// Returns a receiver the caller awaits; dropping it is harmless.
+    pub fn stop_notifier(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *Self::lock_or_recover(&self.stop_ack) = Some(tx);
+        rx
     }
 
     // -----------------------------------------------------------------------
@@ -738,7 +765,7 @@ impl App {
         // cancelled session ends up with a live peer that nothing will clear.
         if self.epoch() != ep { let _ = conn.close(0u32.into(), b"stale"); return Ok(()); }
 
-        let max = self.session.lock().unwrap().max.clamp(2, MAX_PLAYERS);
+        let max = Self::lock_or_recover(&self.session).max.clamp(2, MAX_PLAYERS);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
         let (index, roster, guid, sess_name) = {
             let mut map = self.peers.lock().await;
@@ -996,7 +1023,7 @@ impl App {
             max: w.max,
         });
         {
-            let mut sm = self.session.lock().unwrap();
+            let mut sm = Self::lock_or_recover(&self.session);
             sm.guid = w.guid;
             sm.name = w.session_name.clone();
             sm.max = w.max;
@@ -1019,7 +1046,7 @@ impl App {
         self.send_dll(scdp::joined_max(0, w.index, &peers, &w.session_name, w.max)).await;
         self.push_sessions().await;
         self.log(&format!("joined '{}' index={} flag_hist={:?}", w.session_name, w.index,
-            self.flag_hist.lock().unwrap().clone()));
+            Self::lock_or_recover(&self.flag_hist).clone()));
 
         let app = self.clone();
         let conn3 = conn.clone();
@@ -1106,7 +1133,7 @@ impl App {
     }
 
     async fn upsert_client_peer(self: &Arc<Self>, idx: u32, name: &str) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = Self::lock_or_recover(&self.state);
         if let Some(p) = s.peers.iter_mut().find(|p| p.index == idx) {
             p.name = name.to_string();
         } else {
@@ -1116,7 +1143,7 @@ impl App {
     }
 
     async fn remove_client_peer(self: &Arc<Self>, idx: u32) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = Self::lock_or_recover(&self.state);
         s.peers.retain(|p| p.index != idx);
     }
 
@@ -1135,7 +1162,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut hist = self.peer_chat_ms.lock().unwrap();
+        let mut hist = Self::lock_or_recover(&self.peer_chat_ms);
         let e = hist.entry(peer).or_default();
         e.push(now);
         e.retain(|&t| now.saturating_sub(t) < 2000);
@@ -1208,7 +1235,7 @@ impl App {
         }
         let flags = inner_flags(payload);
         {
-            let mut h = self.flag_hist.lock().unwrap();
+            let mut h = Self::lock_or_recover(&self.flag_hist);
             let e = h.entry(if flags & 1 == 0 { 0 } else { 1 }).or_insert(0);
             *e += 1;
         }
@@ -1326,7 +1353,7 @@ impl App {
             };
             if let Some(s) = parse_announce(&buf[..n], &self.endpoint.id().to_string()) {
                 let list: Vec<LanSession> = {
-                    let mut map = self.lan.lock().unwrap();
+                    let mut map = Self::lock_or_recover(&self.lan);
                     if map.len() < LAN_MAX || map.contains_key(&s.guid) {
                         map.insert(s.guid, LanEntry { session: s, seen: Instant::now() });
                     } else if let Some(old) = map.iter().min_by_key(|(_, e)| e.seen).map(|(g, _)| *g) {
@@ -1339,7 +1366,7 @@ impl App {
                 // the whole session list each time spammed the DLL with identical
                 // T_SESSIONS frames; compare first and only push on change.
                 let changed = {
-                    let mut prev = self.lan_sig.lock().unwrap();
+                    let mut prev = Self::lock_or_recover(&self.lan_sig);
                     let sig: Vec<(String, String, u32, u32)> = list.iter()
                         .map(|s| (s.endpoint_id.clone(), s.name.clone(), s.players, s.max))
                         .collect();
@@ -1357,7 +1384,7 @@ impl App {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let list: Option<Vec<LanSession>> = {
-                let mut map = self.lan.lock().unwrap();
+                let mut map = Self::lock_or_recover(&self.lan);
                 let before = map.len();
                 map.retain(|_, e| e.seen.elapsed() < LAN_TTL);
                 if map.len() != before { Some(map.values().map(|e| e.session.clone()).collect()) } else { None }
@@ -1389,7 +1416,7 @@ impl App {
                     self.start_host(name, max).await;
                 } else {
                     {
-                        let mut s = self.session.lock().unwrap();
+                        let mut s = Self::lock_or_recover(&self.session);
                         if !name.trim().is_empty() { s.name = name.clone(); }
                         s.max = max;
                     }
@@ -1429,9 +1456,9 @@ impl App {
     }
 
     async fn set_local_name(self: &Arc<Self>, name: &str) {
-        *self.local_name.lock().unwrap() = name.to_string();
+        *Self::lock_or_recover(&self.local_name) = name.to_string();
         if self.is_hosting() {
-            self.session.lock().unwrap().host_name = name.to_string();
+            Self::lock_or_recover(&self.session).host_name = name.to_string();
             self.broadcast(F_PEER_JOIN, &peer_join_payload(0, name), None).await;
             self.rebuild_peers().await;
         } else if let Some(h) = self.client.lock().await.as_ref() {
@@ -1467,7 +1494,7 @@ impl App {
             self.start_join_guid(guid, endpoint).await;
             return;
         }
-        let lan_hit = self.lan.lock().unwrap().get(&guid).map(|e| e.session.clone());
+        let lan_hit = Self::lock_or_recover(&self.lan).get(&guid).map(|e| e.session.clone());
         if let Some(l) = lan_hit {
             let Ok(id) = l.endpoint_id.parse::<PublicKey>() else {
                 self.send_dll(scdp::error(5, "bad LAN endpoint id")).await; return;
@@ -1477,7 +1504,7 @@ impl App {
             self.spawn_join(addr).await;
             return;
         }
-        let pending = self.pending_target.lock().unwrap().clone();
+        let pending = Self::lock_or_recover(&self.pending_target).clone();
         if let Some(t) = pending {
             let Ok(id) = t.parse::<PublicKey>() else {
                 self.send_dll(scdp::error(5, "bad endpoint id")).await; return;
@@ -1502,7 +1529,7 @@ impl App {
         // BUG-7: join_addrs lets a LAN session carry a direct socket address;
         // joining by endpoint id alone ignored it and went out over the relay.
         let mut addr = EndpointAddr::new(id);
-        for a in self.join_addrs.lock().unwrap().iter() { addr = addr.with_ip_addr(*a); }
+        for a in Self::lock_or_recover(&self.join_addrs).iter() { addr = addr.with_ip_addr(*a); }
         self.spawn_join(addr).await;
     }
 
@@ -1933,6 +1960,10 @@ mod tests {
     /// Read this executable's own version resource: the old offset returned
     /// None for every real binary, which is exactly what made every peer
     /// version fall back to "build-...".
+    ///
+    /// v1.1.6 BUG-2: this attribute was missing, so the test below never
+    /// compiled or ran and the RVA bounds bug it would have caught shipped.
+    #[test]
     fn pe_file_version_reads_this_executable() {
         // Build a minimal PE32 image: DOS stub, PE header, one section, and a
         // VS_FIXEDFILEINFO blob. The resource directory is declared at
@@ -1998,6 +2029,27 @@ mod tests {
         assert_eq!(s.name, "Castle");
         assert_eq!(s.players, 2);
         assert_eq!(s.addrs.len(), 1);
+    }
+
+    /// v1.1.6 BUG-4: every mutex acquisition goes through lock_or_recover, so
+    /// a panic while a lock was held must not turn into a process-wide abort
+    /// the next time a hot read path touches that field.
+    #[test]
+    fn lock_or_recover_survives_a_poisoned_mutex() {
+        let m = StdMutex::new(7u32);
+        let poisoned = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = m.lock().unwrap();
+                panic!("deliberate panic while holding the lock");
+            })
+            .join()
+            .is_err()
+        });
+        assert!(poisoned, "the helper thread should have panicked");
+        assert!(m.is_poisoned(), "the mutex should be poisoned");
+        // Plain .lock().unwrap() would panic here and take the sidecar down.
+        let guard = App::lock_or_recover(&m);
+        assert_eq!(*guard, 7, "poison recovery must hand back the real value");
     }
 
     #[test]

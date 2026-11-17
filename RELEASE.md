@@ -1,8 +1,64 @@
-# SHC-P2P v1.1.5 - release notes
+# SHC-P2P v1.1.6 - release notes
 
 **Date:** 2026-11-17
 **License:** MIT
-**Baseline:** v1.1.4 (2026-11-17).
+**Baseline:** v1.1.5 (2026-11-17).
+
+## v1.1.6 - the 1.1.5 audit
+
+The v1.1.5 review found two defects in the `pe_file_version` fix itself and two
+remaining gaps. All four are fixed; the v1.1.4 crash fix and the v1.1.5 review
+pass are unchanged and still covered by their tests.
+
+**BUG-1 - `pe_file_version` bounds-checked the RVA against file size.**
+`if res_rva >= data.len()` compared a *Relative Virtual Address* (memory) with
+the *on-disk* size, and it ran **before** the section table mapped the RVA to a
+raw file offset. Any PE32 whose `.rsrc` virtual address sits above the file
+size - the normal case when `SectionAlignment > FileAlignment`, or when a
+trailing `.bss` inflates virtual size - was rejected outright. The v1.1.5 test
+fixture (`img` = `0x800` bytes, `res_rva` = `0x1000`) tripped it exactly. The
+check now runs on the *mapped* offset after the section walk, and the section
+table read itself is bounds-checked against a truncated header.
+
+**BUG-2 - `pe_file_version_reads_this_executable` had no `#[test]`.**
+The attribute was lost when the test body was rewritten in v1.1.5, so the
+function was never compiled into the test binary or run. That is precisely how
+BUG-1 shipped: the test existed, looked right, and was dead code. Restored, and
+it is the test that proves BUG-1 (it failed with `got None` before the fix).
+
+**BUG-3 - `DpLock` / SEH coverage was incomplete.**
+`GetMessageCount`, `GetPlayerName`, `SetPlayerName`, `GetSessionDesc`,
+`SetSessionDesc`, `GetPlayerFlags` and `EnumSessions` all read or mutate
+`o->players`, `o->inbox` or `o->sessions` without the lock. All are now guarded.
+
+Locking the entry points was still not sufficient, and this was the more
+important half of the finding: every one of them calls `EnsurePoll(o)` first,
+and `EnsurePoll` -> `HandleEvent` is the single funnel that appends to
+`o->inbox`, `o->players`, `o->sessions` and `o->maxPlayers`. Taking the lock
+after the poll therefore left the actual mutation unguarded. The lock is now
+taken inside `EnsurePoll`, covering `AddOrUpdatePlayer`, `PushSystemCreate` and
+`PushSystemDestroy` with it - they are reachable only through `HandleEvent`.
+`CRITICAL_SECTION` is recursive, so callers that already hold it are unaffected.
+`EnumSessions` takes the lock only in short critical sections - never across the
+`Sleep` in its poll loop, which would stall the game thread - and snapshots
+`o->sessions` under the lock so a callback that pumps events (N-02) cannot
+mutate the vector mid-iteration. `GetPlayerName` and `GetSessionDesc` no longer
+`memcpy` through the caller's pointer: they build the header locally and copy it
+out with `SafeCopyOut`, so a misreported buffer size faults in the guard rather
+than inside the DLL.
+
+**BUG-4 - remaining `.lock().unwrap()` calls.**
+`lock_or_recover` existed but only four call sites used it; 25 others still
+`unwrap()`ed, so one unrelated panic elsewhere poisoned a mutex and took down
+the sidecar on the next read. All 25 now route through `lock_or_recover`.
+
+**IMPROVEMENT - deterministic shutdown.**
+`main.rs` waited a fixed 300 ms after `Cmd::Stop` hoping `F_SESSION_CLOSED` had
+flushed. That was simultaneously too short (a slow peer queue let `ep.close()`
+win the race, so peers sat out the full 6 s heartbeat) and too long (every idle
+exit paid it). `stop()` now fires a `oneshot` after the broadcast and the peer
+connections are closed; `main.rs` awaits that, with a 2 s backstop for a wedged
+command loop.
 
 ## v1.1.5 - the 1.1.4 review pass
 

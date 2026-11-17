@@ -869,6 +869,13 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
 
 void EnsurePoll(DpObject* o) {
     if (!o) return;
+    // v1.1.6 BUG-3: this is the single funnel that mutates o->inbox,
+    // o->players, o->sessions and o->maxPlayers (via HandleEvent). Locking the
+    // individual COM entry points is not enough: they each call EnsurePoll
+    // *first*, so the poll thread could append while a previous caller was
+    // still reading. CRITICAL_SECTION is recursive, so a caller that already
+    // holds the lock is unaffected.
+    DpLock lk(o);
     BridgeEvent ev;
     // Drain generously: the bridge queue holds up to 4096 events, and a game
     // frame can deliver a burst of DATA. The old 256 cap left a backlog that
@@ -1026,7 +1033,7 @@ HRESULT STDMETHODCALLTYPE EnumSessions(DpObject* o, LPDPSESSIONDESC2, DWORD time
     // BUG-5: the list is a cache filled by kSessions. Without clearing the
     // "fresh" flag first, an earlier scan's results satisfied the early-exit
     // test below and the game was offered a host that had already gone away.
-    o->sessionsUpdated = false;
+    { DpLock lk(o); o->sessionsUpdated = false; }
     o->bridge.Send(kListSessions, nullptr, 0);
     for (DWORD waited = 0; waited < wait; waited += 10) {
         Sleep(10);
@@ -1036,11 +1043,23 @@ HRESULT STDMETHODCALLTYPE EnumSessions(DpObject* o, LPDPSESSIONDESC2, DWORD time
         if (waited && waited % 250 == 0) o->bridge.Send(kListSessions, nullptr, 0);
         // Sessions are already on hand and the bridge has had a fair chance:
         // return early instead of burning the caller's whole timeout.
-        if (waited >= 100 && o->sessionsUpdated) break;
+        // v1.1.6 BUG-3: flag is written by the poll thread. Lock taken and
+        // released per iteration; it must never span the Sleep above or the
+        // game thread would stall behind this scan.
+        if (waited >= 100) {
+            DpLock lk(o);
+            if (o->sessionsUpdated) break;
+        }
     }
-    if (o->sessions.empty()) return DPERR_NOSESSIONS;
     DWORD t = timeout;
-    std::vector<SessionInfo> snap = o->sessions; // callback may pump events (N-02)
+    // v1.1.6 BUG-3: snapshot under the lock; the callback below may pump events
+    // (N-02) and would otherwise mutate the vector we are iterating.
+    std::vector<SessionInfo> snap;
+    {
+        DpLock lk(o);
+        if (o->sessions.empty()) return DPERR_NOSESSIONS;
+        snap = o->sessions;
+    }
     for (auto& s : snap) {
         DPSESSIONDESC2 sd{};
         sd.dwSize = sizeof(sd);
@@ -1101,6 +1120,7 @@ HRESULT STDMETHODCALLTYPE GetGroupName(DpObject*, DPID, LPVOID, LPDWORD size) {
 HRESULT STDMETHODCALLTYPE GetMessageCount(DpObject* o, DPID, LPDWORD count) {
     if (!o || !count) return DPERR_INVALIDPARAM;
     EnsurePoll(o);
+    DpLock lk(o); // v1.1.6 BUG-3: o->inbox is filled by the poll thread
     *count = (DWORD)o->inbox.size();
     return S_OK;
 }
@@ -1206,19 +1226,25 @@ HRESULT STDMETHODCALLTYPE GetPlayerData(DpObject*, DPID, LPVOID, LPDWORD size, D
 HRESULT STDMETHODCALLTYPE GetPlayerName(DpObject* o, DPID id, LPVOID data, LPDWORD size) {
     if (!o || !size) return DPERR_INVALIDPARAM;
     EnsurePoll(o);
+    DpLock lk(o); // v1.1.6 BUG-3: p->name is rewritten by SetPlayerName / poll
     PlayerInfo* p = FindPlayer(o, id);
     if (!p) return DPERR_INVALIDPLAYER;
     DWORD need = (DWORD)(sizeof(DPNAME) + p->name.size() + 1);
     DWORD avail = 0;
     bool have = SafeReadSize(size, &avail);
     if (!data || !have || avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
-    DPNAME* dn = (DPNAME*)data;
-    memset(dn, 0, sizeof(*dn));
-    dn->dwSize = sizeof(DPNAME);
-    char* s = (char*)(dn + 1);
-    memcpy(s, p->name.c_str(), p->name.size() + 1);
-    dn->lpszShortNameA = s;
-    dn->lpszLongNameA = s;
+    // v1.1.6 BUG-3: build the header locally and copy it out under SEH, rather
+    // than memset/field-writing straight through the caller's pointer.
+    DPNAME dn{};
+    dn.dwSize = sizeof(DPNAME);
+    char* s = (char*)data + sizeof(DPNAME);
+    dn.lpszShortNameA = s;
+    dn.lpszLongNameA = s;
+    if (!SafeCopyOut(data, &dn, sizeof(dn)) ||
+        !SafeCopyOut(s, p->name.c_str(), (DWORD)p->name.size() + 1)) {
+        SafeWriteSize(size, need);
+        return DPERR_INVALIDPARAM;
+    }
     SafeWriteSize(size, need);
     return S_OK;
 }
@@ -1226,6 +1252,7 @@ HRESULT STDMETHODCALLTYPE GetPlayerName(DpObject* o, DPID id, LPVOID data, LPDWO
 HRESULT STDMETHODCALLTYPE GetSessionDesc(DpObject* o, LPVOID data, LPDWORD size) {
     if (!o || !size) return DPERR_INVALIDPARAM;
     EnsurePoll(o);
+    DpLock lk(o); // v1.1.6 BUG-3
     DWORD need = sizeof(DPSESSIONDESC2) + (DWORD)o->sessionName.size() + 1;
     DWORD avail = 0;
     bool have = SafeReadSize(size, &avail);
@@ -1236,10 +1263,14 @@ HRESULT STDMETHODCALLTYPE GetSessionDesc(DpObject* o, LPVOID data, LPDWORD size)
     sd.dwMaxPlayers = o->maxPlayers;
     sd.dwCurrentPlayers = (DWORD)o->players.size();
     char* str = (char*)data + sizeof(DPSESSIONDESC2);
-    memcpy(str, o->sessionName.c_str(), o->sessionName.size() + 1);
     sd.lpszSessionNameA = str;
     sd.lpszPasswordA = nullptr;
-    memcpy(data, &sd, sizeof(sd));
+    // v1.1.6 BUG-3: SEH-guarded copy-out (was two raw memcpys).
+    if (!SafeCopyOut(data, &sd, sizeof(sd)) ||
+        !SafeCopyOut(str, o->sessionName.c_str(), (DWORD)o->sessionName.size() + 1)) {
+        SafeWriteSize(size, need);
+        return DPERR_INVALIDPARAM;
+    }
     SafeWriteSize(size, need);
     return S_OK;
 }
@@ -1378,6 +1409,7 @@ HRESULT STDMETHODCALLTYPE SetPlayerData(DpObject*, DPID, LPVOID, DWORD, DWORD) {
 HRESULT STDMETHODCALLTYPE SetPlayerName(DpObject* o, DPID id, LPDPNAME name, DWORD) {
     if (!o) return DPERR_INVALIDOBJECT;
     EnsurePoll(o);
+    DpLock lk(o); // v1.1.6 BUG-3
     PlayerInfo* p = FindPlayer(o, id);
     if (!p) return DPERR_INVALIDPLAYER;
     if (name && name->lpszShortNameA) {
@@ -1391,6 +1423,7 @@ HRESULT STDMETHODCALLTYPE SetPlayerName(DpObject* o, DPID id, LPDPNAME name, DWO
 
 HRESULT STDMETHODCALLTYPE SetSessionDesc(DpObject* o, LPDPSESSIONDESC2 sd, DWORD) {
     if (!o || !sd) return DPERR_INVALIDPARAM;
+    DpLock lk(o); // v1.1.6 BUG-3
     o->session = *sd;
     if (sd->lpszSessionNameA) o->sessionName = sd->lpszSessionNameA;
     if (sd->dwMaxPlayers) o->maxPlayers = sd->dwMaxPlayers;
@@ -1453,6 +1486,7 @@ HRESULT STDMETHODCALLTYPE GetPlayerAccount(DpObject*, DPID, DWORD, LPVOID data, 
 HRESULT STDMETHODCALLTYPE GetPlayerFlags(DpObject* o, DPID id, LPDWORD flags) {
     if (!flags) return DPERR_INVALIDPARAM;
     EnsurePoll(o);
+    DpLock lk(o); // v1.1.6 BUG-3
     PlayerInfo* p = FindPlayer(o, id);
     if (!p) return DPERR_INVALIDPLAYER;
     DWORD f = 0;
