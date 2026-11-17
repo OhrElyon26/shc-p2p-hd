@@ -1,8 +1,38 @@
-# SHC-P2P v1.1.3 - release notes
+# SHC-P2P v1.1.4 - release notes
 
 **Date:** 2026-11-17
 **License:** MIT
-**Baseline:** v1.1.2 (2026-11-16).
+**Baseline:** v1.1.3 (2026-11-17).
+
+## v1.1.4 - the Windows 10 x64 crash
+
+**BUG-10 - the game crashed with c0000005 immediately after the slot-18 probe.**
+`GetPlayerAddress` (IDirectPlay4A slot 18) was returning a 40-byte `DPCAPS`
+struct. Slot 18 must return a **`DPADDRESS` chunk list**; `DPCAPS` belongs to
+`GetPlayerCaps` (slot 19). The game walks the returned buffer as a run of
+`{GUID guidDataType; DWORD dwDataSize; BYTE data[]}` chunks, so it read
+`DPCAPS.dwSize` (40) as the first chunk's GUID, then read a length from
+wherever the walk landed and faulted with `c0000005` inside `dplayx.dll`.
+
+The old slot-18 code path carried a comment claiming the game "passes a
+DPCAPS buffer and the stack address in `size`", and the offline contract
+harness asserted that same 40-byte behaviour - so every test was green while
+the retail game died. The harness now asserts the real contract instead:
+
+- `{TotalSize}` chunk whose payload equals the real list length;
+- `{ServiceProvider}` chunk echoing the GUID passed to `DirectPlayCreate`
+  (the game passes `DPSPGUID_MODEM`, not TCP/IP);
+- `{Modem}` chunk holding a non-empty, double-NUL terminated `REG_MULTI_SZ`
+  connection name - a single NUL makes the consumer read past the chunk and
+  print binary garbage as device names.
+
+The list is 105 bytes total, which matches the reference implementation.
+Every `*size` read, the size write-back and the payload copy are SEH-guarded,
+so a bad caller pointer can no longer fault inside our DLL.
+
+Contract harness: 37 -> 46 checks. `GetPlayerAddress` keeps its
+"return `DPERR_BUFFERTOOSMALL` and write the required size" probe semantics for
+both the `data == NULL` and `*size < needed` cases.
 
 ## v1.1.3 - two instances, log integrity, e2e gate green
 

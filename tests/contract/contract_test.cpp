@@ -11,6 +11,7 @@
 #include <cstring>
 #include <objbase.h>
 #include <cstdint>
+#include <vector>
 #include "../../dll/dplayx.h"
 
 static int g_failures = 0;
@@ -122,19 +123,98 @@ int main(int argc, char** argv) {
     CHECK(hr == S_OK, "GetPlayerCaps(buffer) returns S_OK (got %08lx)", (unsigned long)hr);
     CHECK(caps.dwSize == sizeof(DPCAPS), "DPCAPS.dwSize is 40 (got %lu)", (unsigned long)caps.dwSize);
 
-    // Same probe at slot 18 (0x48), where the game's observed call site lands
-    // in the DirectX header layout (GetPlayerAddress).
-    DWORD size18 = 0;
-    hr = ((FnPlayerAddr)vt[18])(dp, 0, nullptr, &size18);
+    // Slot 18 is GetPlayerAddress and must return a DPADDRESS chunk list.
+    // This used to assert "40-byte DPCAPS", which locked in the bug that
+    // crashed the retail game: the game walks the buffer as chunks, reads
+    // DPCAPS.dwSize as a GUID and faults on the resulting bogus length.
+    //
+    // Expected layout: 3 chunks, each {16-byte GUID, DWORD len, payload}:
+    //   TotalSize      20 + 4                      =  24
+    //   ServiceProvider 20 + 16                    =  36
+    //   Modem          20 + strlen(name) + 2 NULs  =  45
+    //                                              = 105
+    static const char kConnName[] = "Direct Cable Connection";
+    const DWORD kAddressListBytes = 24 + 36 + 20 + (DWORD)sizeof(kConnName) + 1;
+    DWORD addrSize = 0;
+    hr = ((FnPlayerAddr)vt[18])(dp, 0, nullptr, &addrSize);
     CHECK(hr == DPERR_BUFFERTOOSMALL, "slot 18 NULL probe returns DPERR_BUFFERTOOSMALL (got %08lx)",
           (unsigned long)hr);
-    CHECK(size18 == 40, "slot 18 NULL probe writes 40 (got %lu)", (unsigned long)size18);
-    DPCAPS caps18{};
-    DWORD flags18 = 40;
-    hr = ((FnPlayerAddr)vt[18])(dp, 0, &caps18, &flags18);
-    CHECK(hr == S_OK && caps18.dwSize == 40,
-          "slot 18 second probe fills 40-byte DPCAPS (hr=%08lx, size=%lu)",
-          (unsigned long)hr, (unsigned long)caps18.dwSize);
+    CHECK(addrSize == kAddressListBytes,
+          "slot 18 NULL probe reports the full chunk-list size %u (got %lu)",
+          (unsigned)kAddressListBytes, (unsigned long)addrSize);
+    CHECK(addrSize != sizeof(DPCAPS), "slot 18 does NOT report sizeof(DPCAPS) (%lu)", (unsigned long)addrSize);
+
+    std::vector<uint8_t> addr(addrSize, 0);
+    DWORD addrSize2 = addrSize;
+    hr = ((FnPlayerAddr)vt[18])(dp, 0, addr.data(), &addrSize2);
+    CHECK(hr == S_OK, "slot 18 buffer call returns S_OK (got %08lx)", (unsigned long)hr);
+    CHECK(addrSize2 == addrSize, "slot 18 writes back the same size (got %lu)", (unsigned long)addrSize2);
+
+    // Walk it exactly like the game's DPENUMADDRESSCALLBACK does: 16-byte GUID,
+    // 4-byte length, then that many payload bytes, repeated to the end.
+    bool wellFormed = true;
+    bool sawModem = false;
+    bool sawProvider = false;
+    bool totalMatches = false;
+    size_t off = 0;
+    while (off + sizeof(GUID) + sizeof(DWORD) <= addr.size()) {
+        GUID id{};
+        DWORD len = 0;
+        memcpy(&id, &addr[off], sizeof(GUID));
+        memcpy(&len, &addr[off + sizeof(GUID)], sizeof(DWORD));
+        const size_t payload = off + sizeof(GUID) + sizeof(DWORD);
+        if (len > addr.size() - payload) { wellFormed = false; break; }
+        if (memcmp(&id, &DPAID_TotalSize_, sizeof(GUID)) == 0 && len == 4) {
+            DWORD stated = 0;
+            memcpy(&stated, &addr[payload], 4);
+            totalMatches = (stated == addr.size());
+        } else if (memcmp(&id, &DPAID_ServiceProvider_, sizeof(GUID)) == 0 && len == sizeof(GUID)) {
+            sawProvider = true;
+        } else if (memcmp(&id, &DPAID_Modem_, sizeof(GUID)) == 0 && len >= 2) {
+            // Must be non-empty and double-NUL terminated for REG_MULTI_SZ walkers.
+            sawModem = addr[payload] != 0 && addr[payload + len - 1] == 0 && addr[payload + len - 2] == 0;
+        }
+        off = payload + len;
+    }
+    CHECK(wellFormed, "slot 18 chunk list is well formed (no length overruns)");
+    CHECK(off == addr.size(), "slot 18 chunks tile the buffer exactly (stopped at %lu of %lu)",
+          (unsigned long)off, (unsigned long)addr.size());
+    CHECK(totalMatches, "DPAID_TotalSize payload equals the real list length");
+    CHECK(sawProvider, "DPAID_ServiceProvider chunk present with a 16-byte GUID");
+    CHECK(sawModem, "DPAID_Modem chunk present, non-empty, double-NUL terminated");
+
+    // The provider must be echoed from DirectPlayCreate (the game passes MODEM).
+    {
+        GUID modem = DPSPGUID_MODEM_;
+        void* dpModem = nullptr;
+        hr = create(&modem, &dpModem, nullptr);
+        CHECK(hr == S_OK && dpModem, "DirectPlayCreate(DPSPGUID_MODEM) succeeds (hr=%08lx)", (unsigned long)hr);
+        if (dpModem) {
+            void** vtM = *(void***)dpModem;
+            DWORD sz = 0;
+            ((FnPlayerAddr)vtM[18])(dpModem, 0, nullptr, &sz);
+            std::vector<uint8_t> buf(sz ? sz : 1, 0);
+            DWORD sz2 = sz;
+            ((FnPlayerAddr)vtM[18])(dpModem, 0, buf.data(), &sz2);
+            bool modemEchoed = false;
+            size_t o2 = 0;
+            while (o2 + sizeof(GUID) + sizeof(DWORD) <= buf.size()) {
+                GUID id{};
+                DWORD len = 0;
+                memcpy(&id, &buf[o2], sizeof(GUID));
+                memcpy(&len, &buf[o2 + sizeof(GUID)], sizeof(DWORD));
+                const size_t payload = o2 + sizeof(GUID) + sizeof(DWORD);
+                if (len > buf.size() - payload) break;
+                if (memcmp(&id, &DPAID_ServiceProvider_, sizeof(GUID)) == 0 && len == sizeof(GUID)) {
+                    modemEchoed = memcmp(&buf[payload], &modem, sizeof(GUID)) == 0;
+                }
+                o2 = payload + len;
+            }
+            CHECK(modemEchoed, "DPSPGUID_MODEM from DirectPlayCreate is echoed in DPAID_ServiceProvider");
+            ((FnRel)vtM[2])(dpModem);
+        }
+    }
+
 
     ULONG r1 = ((FnRel)vt[2])(dp);
     ULONG r2 = ((FnRel)vt[2])(dp);

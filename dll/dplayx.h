@@ -32,6 +32,32 @@ static const GUID CLSID_DirectPlay_ =
 // {36E95EE0-8577-11CF-960C-0080C7534E82} DPSPGUID_TCPIP
 static const GUID DPSPGUID_TCPIP_ =
     {0x36E95EE0, 0x8577, 0x11CF, {0x96, 0x0C, 0x00, 0x80, 0xC7, 0x53, 0x4E, 0x82}};
+// {44EAA760-CB68-11CF-9C4E-00A0C905425E} DPSPGUID_MODEM
+static const GUID DPSPGUID_MODEM_ =
+    {0x44EAA760, 0xCB68, 0x11CF, {0x9C, 0x4E, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x5E}};
+
+// ---------------------------------------------------------------------------
+// DPAID_* chunk identifiers (dplobby.h)
+//
+// GetPlayerAddress (slot 18) must return a flat DPADDRESS chunk list, NOT a
+// DPCAPS. Each chunk is {GUID id; DWORD dwDataSize; BYTE data[dwDataSize]}.
+// The game walks that list, matches guidDataType against DPAID_Modem, and
+// copies the payload as a NUL-terminated ANSI string. Returning a DPCAPS here
+// instead makes it read DPCAPS.dwSize (40) as the first chunk's GUID and then
+// walk off into garbage lengths - observed as c0000005 in DPLAYX.dll.
+// ---------------------------------------------------------------------------
+// {1318F560-912C-11D0-9DAA-00A0C90A43CB} DPAID_TotalSize
+static const GUID DPAID_TotalSize_ =
+    {0x1318F560, 0x912C, 0x11D0, {0x9D, 0xAA, 0x00, 0xA0, 0xC9, 0x0A, 0x43, 0xCB}};
+// {07D916C0-E0AF-11CF-9C4E-00A0C905425E} DPAID_ServiceProvider
+static const GUID DPAID_ServiceProvider_ =
+    {0x07D916C0, 0xE0AF, 0x11CF, {0x9C, 0x4E, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x5E}};
+// {F6DCC200-A2FE-11D0-9C4F-00A0C905425E} DPAID_Modem
+static const GUID DPAID_Modem_ =
+    {0xF6DCC200, 0xA2FE, 0x11D0, {0x9C, 0x4F, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x5E}};
+// {C4A54DA0-E0AF-11CF-9C4E-00A0C905425E} DPAID_INet
+static const GUID DPAID_INet_ =
+    {0xC4A54DA0, 0xE0AF, 0x11CF, {0x9C, 0x4E, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x5E}};
 
 // ---------------------------------------------------------------------------
 // Error codes (dplay.h)

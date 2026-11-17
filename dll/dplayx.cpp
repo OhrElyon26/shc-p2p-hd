@@ -455,6 +455,11 @@ struct DpObject {
     DWORD lastHelloMs = 0;
     DWORD lastGroupId = 255;
     std::string lastError;
+
+    // The provider GUID the caller passed to DirectPlayCreate. Echoed back
+    // inside the DPAID_ServiceProvider chunk from GetPlayerAddress; the game
+    // asks for DPSPGUID_MODEM, so defaulting to TCP/IP would be a mismatch.
+    GUID providerGuid = DPSPGUID_TCPIP_;
 };
 
 DpObject* g_obj = nullptr;
@@ -546,6 +551,15 @@ void SafeWriteSize(LPDWORD size, DWORD value) {
     if (!size) return;
     __try { *size = value; }
     __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+/// Copy a payload into a caller-supplied buffer, SEH-guarded. GetPlayerAddress
+/// receives a buffer whose real size the game may have misreported, so a plain
+/// memcpy could fault inside our own DLL and get blamed on the game.
+bool SafeCopyOut(void* dst, const void* src, DWORD n) {
+    if (!dst || !src || !n) return false;
+    __try { memcpy(dst, src, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 PlayerInfo* FindPlayer(DpObject* o, DPID id) {
@@ -1032,34 +1046,76 @@ HRESULT STDMETHODCALLTYPE GetMessageCount(DpObject* o, DPID, LPDWORD count) {
     return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE GetPlayerAddress(DpObject* o, DPID id, LPVOID data, LPDWORD size) {
+// Build the DPADDRESS chunk list that GetPlayerAddress (slot 18) must return.
+//
+// Layout is a flat run of chunks, no pointers:
+//   {GUID DPAID_TotalSize;         DWORD 4;   DWORD total_bytes}
+//   {GUID DPAID_ServiceProvider;   DWORD 16;  GUID provider}
+//   {GUID DPAID_Modem;             DWORD n;   "<connection name>\0\0"}
+//
+// The game's consumer matches guidDataType against DPAID_Modem and copies the
+// payload out as a NUL-terminated ANSI string, so the modem chunk must be
+// double-NUL terminated (REG_MULTI_SZ style). A single NUL makes the consumer
+// read past the chunk into the next one and print binary garbage as device
+// names.
+static void AppendChunk(std::vector<uint8_t>& out, const GUID& id, const void* data, DWORD len) {
+    const size_t at = out.size();
+    out.resize(at + sizeof(GUID) + sizeof(DWORD) + len);
+    memcpy(&out[at], &id, sizeof(GUID));
+    memcpy(&out[at + sizeof(GUID)], &len, sizeof(DWORD));
+    if (len && data) memcpy(&out[at + sizeof(GUID) + sizeof(DWORD)], data, len);
+}
+
+static std::vector<uint8_t> BuildAddressList(DpObject* o) {
+    std::vector<uint8_t> out;
+
+    // TotalSize is filled in last, once the real length is known.
+    const size_t total_at = out.size();
+    DWORD zero = 0;
+    AppendChunk(out, DPAID_TotalSize_, &zero, sizeof(DWORD));
+
+    // Echo the provider the caller actually requested in DirectPlayCreate.
+    GUID sp = (o ? o->providerGuid : DPSPGUID_TCPIP_);
+    AppendChunk(out, DPAID_ServiceProvider_, &sp, sizeof(GUID));
+
+    // REG_MULTI_SZ style: the consumer walks this list of device names and
+    // stops on the empty string, so it needs an explicit second NUL. With only
+    // one NUL it reads past the chunk and prints binary garbage as modem names.
+    static const char kConn[] = "Direct Cable Connection\0";
+    AppendChunk(out, DPAID_Modem_, kConn, (DWORD)sizeof(kConn));
+
+    DWORD total = (DWORD)out.size();
+    memcpy(&out[total_at + sizeof(GUID) + sizeof(DWORD)], &total, sizeof(DWORD));
+    return out;
+}
+
+// 18 GetPlayerAddress
+//
+// Contract (dplay.h): the caller probes with data == NULL / a small *size to
+// learn the required length, then calls again with a real buffer.
+//   data == NULL or *size < need -> *size = need, return DPERR_BUFFERTOOSMALL
+//   *size >= need                -> copy the list, *size = need, return S_OK
+//
+// Returning a DPCAPS here (as this used to) is the crash: the game walks the
+// buffer as a chunk list, treats DPCAPS.dwSize (40) as a GUID and then reads a
+// wildly wrong chunk length, faulting with c0000005 inside DPLAYX.dll.
+HRESULT STDMETHODCALLTYPE GetPlayerAddress(DpObject* o, DPID, LPVOID data, LPDWORD size) {
     EnsurePoll(o);
-    // Hedge for the game's caps probe (slot 18 == 0x48 in its call sites):
-    // the second call passes a DPCAPS buffer and the stack address in `size`.
-    if (!data) {
-        if (size) *size = sizeof(DPCAPS);
+    if (!size) return DPERR_INVALIDPARAM;
+
+    const std::vector<uint8_t> list = BuildAddressList(o);
+    const DWORD need = (DWORD)list.size();
+
+    // The size pointer is a caller-supplied stack address and has been seen
+    // bad in the wild, so every read and write of it stays SEH-guarded.
+    DWORD have = 0;
+    const bool readable = SafeReadSize(size, &have);
+
+    if (!data || (readable && have < need)) {
+        SafeWriteSize(size, need);
         return DPERR_BUFFERTOOSMALL;
     }
-    PlayerInfo* p = (o ? FindPlayer(o, id) : nullptr);
-    if (!p) {
-        DWORD avail = 0;
-        bool have = SafeReadSize(size, &avail);
-        if (have && avail < sizeof(DPCAPS)) {
-            SafeWriteSize(size, sizeof(DPCAPS));
-            return DPERR_BUFFERTOOSMALL;
-        }
-        FillCaps(o, (LPDPCAPS)data);
-        SafeWriteSize(size, sizeof(DPCAPS));
-        return S_OK;
-    }
-    const DWORD need = 16;
-    if (!size) return DPERR_INVALIDPARAM;
-    // Same hedge as the caps branch above: the game has been observed passing
-    // a stack address here, so never dereference `size` unguarded.
-    DWORD avail = 0;
-    bool have = SafeReadSize(size, &avail);
-    if (have && avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
-    memset(data, 0, need);
+    if (!SafeCopyOut(data, list.data(), need)) return DPERR_INVALIDPARAM;
     SafeWriteSize(size, need);
     return S_OK;
 }
@@ -1450,13 +1506,17 @@ HRESULT STDMETHODCALLTYPE FactoryLock(IClassFactory*, BOOL) { return S_OK; }
 // Exports
 // ---------------------------------------------------------------------------
 extern "C" HRESULT WINAPI DirectPlayCreate(LPGUID lpGUID, void** lplpDP, IUnknown* pUnk) {
-    (void)lpGUID; (void)pUnk;
+    (void)pUnk;
     __try {
         if (!lplpDP) return E_POINTER;
         *lplpDP = nullptr;
         if (!g_vtblInit) return E_UNEXPECTED;
         DpObject* o = CreateObject();
         if (!o) return E_OUTOFMEMORY;
+        // Remember the provider the caller asked for so GetPlayerAddress can
+        // echo it in the DPAID_ServiceProvider chunk. The game passes
+        // DPSPGUID_MODEM; shipping TCP/IP there would be a visible mismatch.
+        if (lpGUID && o) o->providerGuid = *lpGUID;
         return QI(o, IID_IDirectPlay4A_, (void**)lplpDP);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogWarn("DirectPlayCreate fault 0x%08lx", GetExceptionCode());

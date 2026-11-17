@@ -62,6 +62,6 @@ Write-Host "`nwrote $sums"
 $dll = (Get-Item (Join-Path $dist 'dplayx.dll')).Length
 $exe = (Get-Item (Join-Path $dist 'shc-p2p.exe')).Length
 $exe64 = (Get-Item (Join-Path $dist 'shc-p2p-x64.exe')).Length
-Write-Host ("DLL:        {0,10:N0} B ({1,6:N1} KiB) - budget 150 KiB" -f $dll, ($dll / 1KB))
+Write-Host ("DLL:        {0,10:N0} B ({1,6:N1} KiB) - budget 160 KiB" -f $dll, ($dll / 1KB))
 Write-Host ("sidecar x86:{0,10:N0} B ({1,6:N1} MiB) - budget 20 MiB" -f $exe, ($exe / 1MB))
 Write-Host ("sidecar x64:{0,10:N0} B ({1,6:N1} MiB) - budget 20 MiB" -f $exe64, ($exe64 / 1MB))
