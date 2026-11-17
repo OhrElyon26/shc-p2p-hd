@@ -1,4 +1,4 @@
-﻿# SHC-P2P build script - Windows, VS 2022 Build Tools + Rust MSVC toolchain.
+# SHC-P2P build script - Windows, VS 2022 Build Tools + Rust MSVC toolchain.
 #
 #   .\build.ps1            # DLL + harness + both sidecar architectures
 #   .\build.ps1 -SkipRust  # DLL + harness only
@@ -13,6 +13,22 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+# cargo writes its progress to stderr. With $ErrorActionPreference='Stop'
+# PowerShell turns the first such line into a terminating NativeCommandError,
+# so the script used to abort *after* a perfectly good compile and never
+# reached the second architecture (or the artifact copy). Run cargo with
+# 'Continue' and judge it by $LASTEXITCODE only.
+function Invoke-Cargo {
+    param([string[]]$Arguments)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & cargo @Arguments
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previous }
+    if ($code -ne 0) { throw "cargo $($Arguments -join ' ') failed with exit code $code" }
+}
 
 function Find-VsInstall {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -53,13 +69,11 @@ if (-not $SkipRust) {
     Write-Host "== sidecar (release, x86_64) ==" -ForegroundColor Cyan
     Push-Location (Join-Path $root 'sidecar')
     try {
-        cargo build --release --target x86_64-pc-windows-msvc
-        if ($LASTEXITCODE -ne 0) { throw "cargo build (x64) failed" }
+        Invoke-Cargo @('build', '--release', '--target', 'x86_64-pc-windows-msvc')
         Copy-Item 'target\x86_64-pc-windows-msvc\release\shc-p2p.exe' (Join-Path $dist 'shc-p2p-x64.exe') -Force
 
         Write-Host "== sidecar (release, i686 for Win7/32-bit) ==" -ForegroundColor Cyan
-        cargo build --release --target i686-pc-windows-msvc
-        if ($LASTEXITCODE -ne 0) { throw "cargo build (x86) failed" }
+        Invoke-Cargo @('build', '--release', '--target', 'i686-pc-windows-msvc')
         Copy-Item 'target\i686-pc-windows-msvc\release\shc-p2p.exe' (Join-Path $dist 'shc-p2p.exe') -Force
     } finally {
         Pop-Location
@@ -67,7 +81,10 @@ if (-not $SkipRust) {
 }
 
 Write-Host "== artifacts ==" -ForegroundColor Cyan
-Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+# Plain string output: Format-Table can be pushed out of sequence by the
+# interleaved cargo stderr stream and then throws a format-state error.
+Get-ChildItem $dist | Sort-Object Name |
+    ForEach-Object { Write-Host ("{0,12:N0}  {1}" -f $_.Length, $_.Name) }
 
 if ($Test) {
     Write-Host "== contract harness ==" -ForegroundColor Cyan

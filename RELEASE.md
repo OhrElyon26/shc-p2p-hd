@@ -1,8 +1,67 @@
-# SHC-P2P v1.1.0 - release notes
+# SHC-P2P v1.1.3 - release notes
 
-**Date:** 2026-11-16
+**Date:** 2026-11-17
 **License:** MIT
-**Baseline:** v1.0.9 (2026-11-15).
+**Baseline:** v1.1.2 (2026-11-16).
+
+## v1.1.3 - two instances, log integrity, e2e gate green
+
+**BUG-07 - a second sidecar could not start at all.** The v1.1.2 single-instance
+guard used one fixed global mutex name, so any second sidecar died with exit 2
+before printing `endpoint_id=`/`port=`. That broke far more than the test
+harness: the e2e pair, a portable copy on a second profile, and every headless
+run beside a running GUI. The guard is now scoped by `SHC_P2P_GUARD_PORT`:
+
+- unset (normal double-click) -> global name, so the real double-launch is still
+  rejected with exit 2 - BUG-01 does **not** regress;
+- set -> `Local\SHC-P2P-SingleInstance-<port>`, so unrelated instances coexist;
+- junk/empty values fall back to the global name instead of a bogus scope.
+
+**BUG-07b - the refusal was silent in headless mode.** The message only went to
+the GUI state and the log, both invisible to a harness that reads stdout. It is
+now also written to stderr.
+
+**BUG-08 - interleaved log lines.** `log_line` emitted prefix, timestamp and
+message as separate writes, so concurrent tasks produced corrupted lines such
+as `[[1794841798395] 1794841798395endpoint online] endpoint online`. One
+`write_all` of a fully formatted line on an `O_APPEND` handle keeps every line
+intact. The log is the main troubleshooting artifact in the README.
+
+**BUG-09 - duplicated "endpoint online".** `main.rs` logged it from its own
+task in addition to `relay_watch()`, which also clears the LAN warning. The
+duplicate is removed; the surviving line is the one tied to the state update.
+
+## Verification
+
+- `cargo check --all-targets`: 0 warnings.
+- `cargo test`: **14/14** (3 new: guard naming global/scoped, log-line
+  integrity under 8 threads x 25 writes).
+- `cargo build --release`: x86 Finished, x64 Finished.
+- Contract harness: **31/31**.
+- Bridge test (real DLL <-> real sidecar): **37/37**.
+- E2E over real iroh on the **release** binary: E2E OK (join, T_LIST, datagram
+  + guaranteed DATA, quality, Leave -> SESSIONLOST).
+- Guard behaviour checked on the release binary: plain second launch exits 2
+  with a visible message; scoped pair runs; log has one clean `endpoint online`.
+- Sizes: DLL 152,064 B (148.5 KiB); x86 10,100,736 B (9.6 MiB);
+  x64 12,265,984 B (11.7 MiB).
+
+## Still open
+
+Hardware verification only: retail-game Host/Join/match, the Win10/Win11 VM
+matrix, and the two-machine LAN test.
+
+**Artifacts:** `dplayx.dll` (PE32 x86), `shc-p2p.exe` (x86), `shc-p2p-x64.exe`,
+`contract_test.exe`, `README.md`, `LICENSE`, `SHA256SUMS.txt`.
+
+## v1.1.2 - AIO review fixes
+
+BUG-01 real named single-instance mutex with a kept handle; BUG-02 read-only
+endpoint ID field; BUG-03 display name auto-saves on Enter/focus loss; BUG-04
+Join endpoint-ID format validation; BUG-05 single "Leave session & return home";
+BUG-06 chat Enter via `key_pressed`. M1 `detect_game_version()` reads the real
+game build (PE VS_FIXEDFILEINFO, then a size+mtime fingerprint, else the
+sidecar version). The e2e harness was still red at this point - fixed in 1.1.3.
 
 ## v1.1.0 - all P0 TODO items complete
 

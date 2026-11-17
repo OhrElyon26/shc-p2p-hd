@@ -58,14 +58,10 @@ fn main() -> Result<()> {
             }
         });
     }
-    {
-        let ep2 = ep.clone();
-        let a = application.clone();
-        rt.spawn(async move {
-            ep2.online().await;
-            a.log("endpoint online");
-        });
-    }
+    // No separate online logger here: relay_watch() already logs "endpoint
+    // online" (and clears the LAN warning). Logging it twice from main.rs
+    // produced a duplicated, interleaved line that made one run look like two
+    // sidecars (BUG-09).
 
     application.set_join_addrs(join_addrs);
     if want_host {

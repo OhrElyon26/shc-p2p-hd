@@ -228,6 +228,21 @@ pub fn data_dir() -> PathBuf {
 
 pub fn log_path() -> PathBuf { data_dir().join("sidecar.log") }
 
+/// Name of the single-instance mutex (BUG-01/BUG-07).
+///
+/// A second SHC-P2P that is *deliberately* started next to the first (the e2e
+/// harness starts a host and a join sidecar, and a portable copy on a second
+/// profile does the same) must not be rejected, so an explicit
+/// `SHC_P2P_GUARD_PORT` scopes the name. Without it - the normal double-click
+/// case - the plain global name applies and the second launch still exits 2.
+pub fn instance_guard_name(guard_port: Option<&str>) -> String {
+    const BASE: &str = "Local\\SHC-P2P-SingleInstance";
+    match guard_port.map(str::trim).and_then(|v| v.parse::<u16>().ok()) {
+        Some(port) => format!("{BASE}-{port}"),
+        None => BASE.to_string(),
+    }
+}
+
 /// Real game build for the version column (M1). An explicit override wins; then
 /// we read the Stronghold Crusader EXE's PE version resource; then the file's
 /// size+timestamp as a stable fingerprint. Never reports "unknown" when a game
@@ -318,10 +333,17 @@ pub fn log_line(path: &PathBuf, msg: &str) {
     if len > 5 * 1024 * 1024 {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
+    // BUG-08: format the whole line first and emit it with ONE write_all.
+    // `writeln!(f, "[{}] {}", ts, msg)` issues several writes for one line
+    // (prefix, timestamp, message), so two tasks logging at the same time
+    // interleave into corrupted lines like "[[179...] 179...] endpoint online".
+    // The log is the primary troubleshooting artifact (README), so it must not
+    // be garbage. O_APPEND keeps a single write atomic on the OS side.
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis()).unwrap_or(0);
+    let line = format!("[{ts}] {msg}\n");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{}] {}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis()).unwrap_or(0), msg);
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -359,8 +381,15 @@ impl App {
         // Single-instance lock via a NAMED kernel mutex (BUG-01): an unnamed
         // mutex never returns ERROR_ALREADY_EXISTS, and the handle must be kept
         // alive for the whole process or the next launch succeeds.
-        const MUTEX_NAME: &str = "Local\\SHC-P2P-SingleInstance";
-        let wide: Vec<u16> = MUTEX_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        //
+        // BUG-07: the name must be SCOPED per instance, otherwise a second
+        // sidecar that is deliberately started next to the first (host + join
+        // in the e2e harness, or a portable copy on a second profile) exits 2
+        // with no output. `SHC_P2P_GUARD_PORT` selects the scope; without it
+        // (the normal double-click case) the plain global name applies.
+        let mutex_name = instance_guard_name(
+            std::env::var("SHC_P2P_GUARD_PORT").ok().as_deref());
+        let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
         let mtx = unsafe {
             windows_sys::Win32::System::Threading::CreateMutexW(
                 std::ptr::null(), 0, wide.as_ptr())
@@ -374,6 +403,10 @@ impl App {
         app.instance_guard.store(mtx as *mut std::ffi::c_void, Ordering::SeqCst);
         if already {
             app.report_error("Another SHC-P2P instance is already running.");
+            // BUG-07b: the GUI shows this inline, but the headless mode writes
+            // endpoint_id=/port= only AFTER the guard, so without this line a
+            // test harness sees a silent exit with exit code 2 and no output.
+            eprintln!("Another SHC-P2P instance is already running.");
             std::process::exit(2);
         }
         app
@@ -1730,6 +1763,54 @@ mod tests {
         p.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(inner_to(&p), 7);
         assert_eq!(inner_to(&[]), 0);
+    }
+
+    #[test]
+    fn guard_name_is_global_without_a_scope() {
+        // The plain double-click case must stay global so a second launch is
+        // rejected (BUG-01 must not regress).
+        assert_eq!(instance_guard_name(None), "Local\\SHC-P2P-SingleInstance");
+        // Junk values fall back to the global name instead of a bogus scope.
+        assert_eq!(instance_guard_name(Some("")), "Local\\SHC-P2P-SingleInstance");
+        assert_eq!(instance_guard_name(Some("nope")), "Local\\SHC-P2P-SingleInstance");
+        // 0 is a legitimate parsed port, not "absent".
+        assert_ne!(instance_guard_name(Some("0")), instance_guard_name(None));
+    }
+
+    #[test]
+    fn guard_name_is_distinct_per_scope() {
+        // BUG-07: host and join sidecars in one test run must not collide.
+        let a = instance_guard_name(Some("19105"));
+        let b = instance_guard_name(Some("19115"));
+        assert_ne!(a, b);
+        assert!(a.ends_with("-19105") && b.ends_with("-19115"));
+        assert_eq!(a, instance_guard_name(Some(" 19105 ")));
+    }
+
+    #[test]
+    fn log_lines_stay_on_one_line() {
+        // BUG-08: a log line carries exactly one "[ts] " prefix and one newline,
+        // so concurrent writers cannot interleave halves of different lines.
+        let dir = std::env::temp_dir().join(format!("shc-log-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("t.log");
+        let _ = std::fs::remove_file(&path);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let path = path.clone();
+                s.spawn(move || {
+                    for _ in 0..25 { log_line(&path, &format!("worker {i} message")); }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 200, "200 lines, got {}", lines.len());
+        for l in lines {
+            assert!(l.starts_with('['), "no timestamp prefix: {l:?}");
+            assert!(l.contains("] worker "), "malformed line: {l:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

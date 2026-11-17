@@ -6,8 +6,13 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist'
 
 if (-not $SkipBuild) {
-    & (Join-Path $root 'build.ps1') -Test
-    if ($LASTEXITCODE -ne 0) { throw "build.ps1 failed" }
+    # build.ps1 writes cargo progress to stderr and is judged by $LASTEXITCODE,
+    # but PowerShell still raises a NativeCommandError under 'Stop'. Keep going.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & (Join-Path $root 'build.ps1') -Test; $buildCode = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $previous }
+    if ($buildCode -ne 0) { throw "build.ps1 failed" }
 }
 
 foreach ($f in 'README.md', 'LICENSE', 'RELEASE.md') {

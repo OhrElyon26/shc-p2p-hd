@@ -4,7 +4,7 @@ Restores LAN and internet multiplayer for **Stronghold Crusader HD** (GOG,
 Steam) and the original 2002 release on Windows 10/11 (Windows 7 SP1/8.1 are
 best effort - see Known limitations).
 
-Current release: **v1.1.0** (2026-11-16).
+Current release: **v1.1.3** (2026-11-17).
 
 No installer. No administrator rights. No registry. No system files touched.
 Two files, both deletable.
@@ -64,6 +64,10 @@ Both roll at 5 MB. Attach both when reporting a problem. Common cases:
 
 - **Join list stays empty** ? the sidecar is not running, or the DLL is not in
   the game folder. Check `dplayx.log` for `bridge: hello ack`.
+- **"Another SHC-P2P instance is already running."** ? one sidecar is already
+  up; close it (or use the running window) instead of starting a second one.
+  Two *deliberately* separate sidecars can coexist when each gets its own
+  `SHC_P2P_GUARD_PORT`.
 - **"Connecting?" forever** ? corporate/university networks that block UDP can
   also block relay; switch to **LAN only** or try another network.
 - **Everything is Relayed** ? symmetric NAT or a strict firewall; playable, but
@@ -95,6 +99,10 @@ End-to-end transport test (no game required):
 ```powershell
 python tests\e2e_bridge.py
 ```
+
+The harness starts a host and a join sidecar in one session, so it sets
+`SHC_P2P_GUARD_PORT` (the single-instance scope) to a different value per
+sidecar; without it a second launch is rejected by design.
 
 License: MIT (see `LICENSE`).
 
