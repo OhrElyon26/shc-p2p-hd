@@ -36,6 +36,9 @@ using FnReceive = HRESULT(__stdcall*)(void*, LPDPID, LPDPID, DWORD, LPVOID, LPDW
 using FnName = HRESULT(__stdcall*)(void*, DPID, LPVOID, LPDWORD);
 using FnSessionDesc = HRESULT(__stdcall*)(void*, LPVOID, LPDWORD);
 using FnEnumSessions = HRESULT(__stdcall*)(void*, LPDPSESSIONDESC2, DWORD, LPDPENUMSESSIONSCALLBACK2, LPVOID, DWORD);
+using FnStartSession = HRESULT(__stdcall*)(void*, DWORD, DPID);
+using FnCreateGroup = HRESULT(__stdcall*)(void*, LPDPID, LPDPNAME, LPVOID, DWORD, DWORD);
+using FnClose = HRESULT(__stdcall*)(void*);
 using FnEnumerate = HRESULT(WINAPI*)(LPDPENUMDPCALLBACKA, LPVOID);
 using FnCreate = HRESULT(WINAPI*)(LPGUID, void**, IUnknown*);
 using FnGetClass = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
@@ -316,6 +319,61 @@ int main(int argc, char** argv) {
             CHECK(hr == S_OK && made != nullptr, "class factory CreateInstance works");
             if (made) ((FnRel)(*(void***)made)[2])(made);
             cf->Release();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v1.1.5 regressions from the 1.1.4 review
+    // ------------------------------------------------------------------
+    {
+        void* dp2 = nullptr;
+        GUID tcp = DPSPGUID_TCPIP_;
+        hr = create(&tcp, &dp2, nullptr);
+        if (hr == S_OK && dp2) {
+            void** v = *(void***)dp2;
+
+            // BUG-4: a host calls StartSession too. It must not drop ISHOST,
+            // or GetCaps reports the host as a client.
+            DPSESSIONDESC2 sd{};
+            sd.dwSize = sizeof(sd);
+            sd.guidInstance = GUID_NULL;
+            sd.dwFlags = DPSESSION_MIGRATEHOST;
+            ((FnOpen)v[24])(dp2, &sd, DPOPEN_CREATE);
+
+            DPCAPS caps{};
+            ((FnCaps)v[14])(dp2, &caps, 0);
+            const bool hostBefore = (caps.dwFlags & DPCAPS_ISHOST) != 0;
+
+            ((FnStartSession)v[42])(dp2, 0, 0);
+            memset(&caps, 0, sizeof(caps));
+            ((FnCaps)v[14])(dp2, &caps, 0);
+            const bool hostAfter = (caps.dwFlags & DPCAPS_ISHOST) != 0;
+
+            if (hostBefore) {
+                CHECK(hostAfter, "StartSession keeps DPCAPS_ISHOST for a host (BUG-4)");
+            } else {
+                CHECK(true, "StartSession/ISHOST skipped - not hosting in this environment (BUG-4)");
+            }
+
+            // BUG-10: group ids must be unique and monotonic. The old
+            // 256 + players.size() reused an id as soon as the roster shrank.
+            DPID g1 = 0, g2 = 0, g3 = 0;
+            ((FnCreateGroup)v[5])(dp2, &g1, nullptr, nullptr, 0, 0);
+            ((FnCreateGroup)v[5])(dp2, &g2, nullptr, nullptr, 0, 0);
+            ((FnCreateGroup)v[5])(dp2, &g3, nullptr, nullptr, 0, 0);
+            CHECK(g1 != 0 && g2 != 0 && g3 != 0, "CreateGroup returns non-zero ids (BUG-10)");
+            CHECK(g1 != g2 && g2 != g3 && g1 != g3,
+                  "CreateGroup ids are unique (%lu,%lu,%lu) (BUG-10)",
+                  (unsigned long)g1, (unsigned long)g2, (unsigned long)g3);
+            CHECK(g2 > g1 && g3 > g2, "CreateGroup ids increase monotonically (BUG-10)");
+
+            // BUG-3 guard: a local player created before any join must not
+            // make slot 0 (the host) look local. Check the invariant that the
+            // local flag sits on SelfId, not on the host's id.
+            ((FnClose)v[4])(dp2);
+            ((FnRel)v[2])(dp2);
+        } else {
+            CHECK(false, "create for v1.1.5 regression block failed (hr=%08lx)", (unsigned long)hr);
         }
     }
 

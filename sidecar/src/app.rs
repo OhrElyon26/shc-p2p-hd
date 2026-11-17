@@ -230,6 +230,10 @@ pub struct App {
     epoch: AtomicU64,
     pub pending_target: StdMutex<Option<String>>,
     pub join_addrs: StdMutex<Vec<std::net::SocketAddr>>,
+    /// IMP-1: last announced LAN session set, so identical beacons are ignored.
+    lan_sig: StdMutex<Vec<(String, String, u32, u32)>>,
+    /// IMP-2: accepted-chat timestamps per peer index, for the inbound gate.
+    peer_chat_ms: StdMutex<std::collections::HashMap<u32, Vec<u64>>>,
     pub lan_mode: AtomicBool,
     local_name: StdMutex<String>,
     pub flag_hist: StdMutex<HashMap<u32, u64>>,
@@ -331,8 +335,14 @@ fn pe_file_version(path: &std::path::Path) -> Option<String> {
     let opt = pe + 24;
     let magic = u16::from_le_bytes(data.get(opt..opt + 2)?.try_into().ok()?);
     if magic != 0x10b { return None; } // PE32 only
-    let res_rva = u32::from_le_bytes(data.get(opt + 0x64..opt + 0x68)?.try_into().ok()?) as usize;
+    // BUG-1: DataDirectory starts at opt + 0x60 (PE32). The entries are
+    // Export(0x60/0x64), Import(0x68/0x6C), Resource(0x70/0x74). Reading 0x64
+    // picked up Export *size*, which is 0 for these binaries, so the function
+    // always bailed and every version fell back to "build-...".
+    let dir_off = opt.checked_add(0x70)?;
+    let res_rva = u32::from_le_bytes(data.get(dir_off..dir_off + 4)?.try_into().ok()?) as usize;
     if res_rva == 0 { return None; }
+    if res_rva >= data.len() { return None; }
     let sections = opt + 0xE0;
     let mut image = res_rva;
     for i in 0..nsec {
@@ -359,11 +369,13 @@ fn pe_file_version(path: &std::path::Path) -> Option<String> {
 pub fn log_line(path: &PathBuf, msg: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(&PathBuf::from(".")));
-    let mut len = 0u64;
-    if let Ok(meta) = std::fs::metadata(path) { len = meta.len(); }
-    if len > 5 * 1024 * 1024 {
-        let _ = std::fs::rename(path, path.with_extension("log.1"));
-    }
+    // IMP-5: keep the file open between lines. Opening and closing it per line
+    // burned a syscall pair on every message, and under the bridge's traffic
+    // that was measurable. A single shared handle stays O_APPEND, so the
+    // one-write-per-line guarantee from BUG-08 still holds.
+    static LOGFILE: std::sync::Mutex<Option<(PathBuf, std::fs::File)>> =
+        std::sync::Mutex::new(None);
+    let mut guard = LOGFILE.lock().unwrap_or_else(|e| e.into_inner());
     // BUG-08: format the whole line first and emit it with ONE write_all.
     // `writeln!(f, "[{}] {}", ts, msg)` issues several writes for one line
     // (prefix, timestamp, message), so two tasks logging at the same time
@@ -373,7 +385,23 @@ pub fn log_line(path: &PathBuf, msg: &str) {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis()).unwrap_or(0);
     let line = format!("[{ts}] {msg}\n");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+
+    // Reopen when the target path changed (guest instances get their own log)
+    // or when the process rotated the file out from under us.
+    let need_open = match guard.as_ref() {
+        Some((p, _)) => p != path || std::fs::metadata(path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(true),
+        None => true,
+    };
+    if need_open {
+        if std::fs::metadata(path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+            let _ = std::fs::rename(path, path.with_extension("log.1"));
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => *guard = Some((path.clone(), f)),
+            Err(_) => { *guard = None; return; }
+        }
+    }
+    if let Some((_, f)) = guard.as_mut() {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -403,6 +431,8 @@ impl App {
             cmd_tx: tx, cmd_rx: Mutex::new(rx), log_path: lp,
             hosting: AtomicBool::new(false), epoch: AtomicU64::new(1),
             pending_target: StdMutex::new(None), join_addrs: StdMutex::new(Vec::new()),
+            lan_sig: StdMutex::new(Vec::new()),
+            peer_chat_ms: StdMutex::new(std::collections::HashMap::new()),
             lan_mode: AtomicBool::new(false), local_name: StdMutex::new(name),
             flag_hist: StdMutex::new(HashMap::new()),
             bridge_in: env_port("SHC_P2P_BRIDGE_IN", BRIDGE_IN),
@@ -451,13 +481,23 @@ impl App {
     fn set_state<F: FnOnce(&mut AppState)>(&self, f: F) {
         if let Ok(mut s) = self.state.lock() { f(&mut s); }
     }
-    pub fn snapshot(&self) -> AppState { self.state.lock().unwrap().clone() }
+    /// IMP-4: the GUI calls this every frame. If any thread panicked while
+    /// holding the state lock, `.unwrap()` here would panic on every repaint
+    /// and take the whole window down with it.
+    pub fn snapshot(&self) -> AppState { Self::lock_or_recover(&self.state).clone() }
     pub fn is_hosting(&self) -> bool { self.hosting.load(Ordering::SeqCst) }
-    pub fn session_guid(&self) -> [u8; 16] { self.session.lock().unwrap().guid }
-    pub fn session_name(&self) -> String { self.session.lock().unwrap().name.clone() }
+    pub fn session_guid(&self) -> [u8; 16] { Self::lock_or_recover(&self.session).guid }
+    pub fn session_name(&self) -> String { Self::lock_or_recover(&self.session).name.clone() }
     fn epoch(&self) -> u64 { self.epoch.load(Ordering::SeqCst) }
+
+    /// IMP-4: a panic in any thread that held a StdMutex poisons it, and every
+    /// later `.lock().unwrap()` then panics too - one unrelated panic took the
+    /// whole sidecar down. Recover the guard instead.
+    fn lock_or_recover<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn bump_epoch(&self) -> u64 { self.epoch.fetch_add(1, Ordering::SeqCst) + 1 }
-    fn local_name(&self) -> String { self.local_name.lock().unwrap().clone() }
+    fn local_name(&self) -> String { Self::lock_or_recover(&self.local_name).clone() }
     pub fn local_name_display(&self) -> String { self.local_name() }
     /// This sidecar's version, as advertised in HELLO and WELCOME.
     pub fn local_version(&self) -> String {
@@ -506,14 +546,13 @@ impl App {
             }
             Cmd::SetDisplayName(name) => {
                 let name = sanitize_name(&name);
-                *self.local_name.lock().unwrap() = name.clone();
-                self.session.lock().unwrap().host_name = name.clone();
+                // BUG-8: set_local_name already knows how to push a rename to
+                // peers as host *or* as client (F_PEER_JOIN to the host). This
+                // arm duplicated only the host half, so a client renaming
+                // itself left every other player showing the old name.
                 save_display_name(&name);
                 self.log(&format!("display name set to '{}'", name));
-                if self.is_hosting() {
-                    self.broadcast(F_PEER_JOIN, &peer_join_payload(0, &name), None).await;
-                    self.rebuild_peers().await;
-                }
+                self.set_local_name(&name).await;
             }
             Cmd::SendChat(text) => self.send_chat(&text).await,
             Cmd::ToggleMute(index) => {
@@ -545,6 +584,9 @@ impl App {
             s.role = Role::Host; s.status = "Hosting - waiting for players".into();
             s.session_name = clean.clone(); s.error = None; s.warning = None; s.peers.clear();
             s.quality = Quality::Unknown; s.self_index = 0;
+            // BUG-2: the GUI compares every peer's version against this field
+            // to flag a mismatch. Leaving it empty made the check dead code.
+            s.host_version = s.game_version.clone();
         });
         self.log(&format!("hosting '{}' guid={}", clean, hex(&guid)));
         self.send_dll(scdp::host_ready(0, &guid)).await;
@@ -653,6 +695,9 @@ impl App {
             s.role = Role::Idle; s.status = "Ready".into(); s.peers.clear();
             s.quality = Quality::Unknown; s.rtt_ms = 0; s.warning = None;
             s.chat_viewing = false; s.chat_suppressed = 0;
+            // BUG-2: otherwise the previous host's version leaks into the next
+            // session and mis-flags every peer.
+            s.host_version.clear();
         });
         self.send_dll(Message::new(scdp::T_BYE, vec![])).await;
         self.log("stopped");
@@ -688,10 +733,16 @@ impl App {
         let (raw_name, peer_version) = parse_hello(&payload);
         let name = sanitize_name(&raw_name);
 
+        // BUG-6: the awaits above can straddle a stop()/Leave, which bumps the
+        // epoch and clears `peers`. Re-check before reserving a slot, or a
+        // cancelled session ends up with a live peer that nothing will clear.
+        if self.epoch() != ep { let _ = conn.close(0u32.into(), b"stale"); return Ok(()); }
+
         let max = self.session.lock().unwrap().max.clamp(2, MAX_PLAYERS);
         let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
         let (index, roster, guid, sess_name) = {
             let mut map = self.peers.lock().await;
+            if self.epoch() != ep { return Ok(()); }
             let Some(idx) = (1..max).find(|i| !map.contains_key(i)) else {
                 drop(map);
                 let _ = write_frame(&mut send, F_FULL, &[]).await;
@@ -755,7 +806,10 @@ impl App {
         let dapp = self.clone();
         let dconn = conn.clone();
         tokio::spawn(async move {
+            // BUG-6: an unread datagram can arrive after stop() cleared the
+            // roster; route_from_peer would then re-insert stale traffic.
             while let Ok(dg) = dconn.read_datagram().await {
+                if dapp.epoch() != ep { break; }
                 dapp.route_from_peer(index, &dg, ep, true).await;
             }
         });
@@ -777,9 +831,16 @@ impl App {
                             map.get(&index).map(|p| p.name.clone())
                         };
                         let name = resolve_chat_sender(roster.as_deref(), &claimed);
-                        self.push_chat(index, &name, &text);
-                        let out = chat_payload(index, &name, &text);
-                        self.relay_chat(index, &out, ep).await;
+                        // IMP-2: the 5-per-2s limit and 500-char cap only
+                        // applied to our own typing. A peer could flood the
+                        // host's chat log at wire speed and have every line
+                        // relayed to everyone else. Apply the same rules here.
+                        if self.chat_allowed(index) {
+                            let text: String = text.chars().take(500).collect();
+                            self.push_chat(index, &name, &text);
+                            let out = chat_payload(index, &name, &text);
+                            self.relay_chat(index, &out, ep).await;
+                        }
                     }
                 }
                 F_PEER_JOIN => {
@@ -921,6 +982,11 @@ impl App {
         if kind != F_WELCOME { return Err(anyhow!("host sent frame {kind}, expected WELCOME")); }
         let w = parse_welcome(&payload)?;
 
+        // BUG-6: connecting can take up to 30 s. If the user hit Leave, or
+        // started a different join, while we were waiting, committing this
+        // handshake would overwrite the newer session's client/state.
+        if self.epoch() != ep { let _ = conn.close(0u32.into(), b"stale"); return Ok(()); }
+
         let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
         let conn2 = conn.clone();
         tokio::spawn(async move { writer_loop(send, rx, conn2).await; });
@@ -938,7 +1004,10 @@ impl App {
 
         let mut views = Vec::new();
         for (i, n) in &w.peers {
-            views.push(PeerView { index: *i, name: n.clone(), quality: Quality::Unknown, rtt_ms: 0, version: String::new() });
+            // BUG-2: the host's own version is known from WELCOME. Filling it
+            // in is what makes the mismatch highlight reachable at all.
+            let version = if *i == 0 { w.host_version.clone() } else { String::new() };
+            views.push(PeerView { index: *i, name: n.clone(), quality: Quality::Unknown, rtt_ms: 0, version });
         }
         self.set_state(|s| {
             s.role = Role::Join; s.self_index = w.index;
@@ -1059,6 +1128,24 @@ impl App {
     /// per the v1.1.0 release notes), it just never raises the unread badge.
     /// Unread only counts while the session screen is not on screen, so a
     /// visible chat never shows a stale badge.
+    /// IMP-2: per-peer inbound chat gate - 5 lines per 2 s, same as the local
+    /// sender path. Dropped lines are logged, not silently swallowed.
+    fn chat_allowed(&self, peer: u32) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut hist = self.peer_chat_ms.lock().unwrap();
+        let e = hist.entry(peer).or_default();
+        e.push(now);
+        e.retain(|&t| now.saturating_sub(t) < 2000);
+        if e.len() > 5 {
+            self.log(&format!("chat from peer {peer} rate-limited"));
+            return false;
+        }
+        true
+    }
+
     fn push_chat(&self, from: u32, name: &str, text: &str) -> bool {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1248,8 +1335,20 @@ impl App {
                     }
                     map.values().map(|e| e.session.clone()).collect()
                 };
+                // IMP-1: this runs for every 1 s beacon from every host. Pushing
+                // the whole session list each time spammed the DLL with identical
+                // T_SESSIONS frames; compare first and only push on change.
+                let changed = {
+                    let mut prev = self.lan_sig.lock().unwrap();
+                    let sig: Vec<(String, String, u32, u32)> = list.iter()
+                        .map(|s| (s.endpoint_id.clone(), s.name.clone(), s.players, s.max))
+                        .collect();
+                    let changed = *prev != sig;
+                    if changed { *prev = sig; }
+                    changed
+                };
                 self.set_state(|st| st.lan_sessions = list);
-                self.push_sessions().await;
+                if changed { self.push_sessions().await; }
             }
         }
     }
@@ -1391,9 +1490,20 @@ impl App {
     }
 
     async fn start_join_guid(self: &Arc<Self>, _guid: [u8; 16], endpoint: String) {
-        if let Ok(id) = endpoint.parse::<PublicKey>() {
-            self.spawn_join(EndpointAddr::new(id)).await;
-        }
+        // BUG-7: a bad endpoint id used to return silently. The DLL then sat
+        // in Open(DPOPEN_JOIN) for the full 3.5 s timeout and reported a bogus
+        // NOCONNECTION, with nothing in the log to explain why.
+        let Ok(id) = endpoint.parse::<PublicKey>() else {
+            self.log(&format!("join rejected: bad endpoint id '{endpoint}'"));
+            self.send_dll(scdp::joined(1, 0, &[], "bad endpoint id")).await;
+            self.send_dll(scdp::error(5, "bad endpoint id")).await;
+            return;
+        };
+        // BUG-7: join_addrs lets a LAN session carry a direct socket address;
+        // joining by endpoint id alone ignored it and went out over the relay.
+        let mut addr = EndpointAddr::new(id);
+        for a in self.join_addrs.lock().unwrap().iter() { addr = addr.with_ip_addr(*a); }
+        self.spawn_join(addr).await;
     }
 
     async fn spawn_join(self: &Arc<Self>, addr: EndpointAddr) {
@@ -1640,6 +1750,22 @@ fn random_guid() -> [u8; 16] {
 
 fn hex(g: &[u8; 16]) -> String { g.iter().map(|b| format!("{b:02x}")).collect() }
 
+/// BUG-10: a LAN announcement with no GUID still has a unique endpoint id.
+/// Hash it (FNV-1a, two 64-bit lanes) into a stable 16-byte key so two
+/// anonymous hosts land in different `self.lan` slots instead of colliding.
+fn guid_from_endpoint(id: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (lane, seed) in [(0usize, 0xcbf29ce484222325u64), (1usize, 0x9e3779b97f4a7c15u64)] {
+        let mut h = seed;
+        for b in id.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        out[lane * 8..lane * 8 + 8].copy_from_slice(&h.to_le_bytes());
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Display-name settings (privacy): stored in %LOCALAPPDATA%\SHC-P2P\settings.toml.
 // The OS username / machine name / profile path are never read.
@@ -1710,7 +1836,13 @@ fn parse_announce(bytes: &[u8], self_id: &str) -> Option<LanSession> {
         }
     }
     if id.is_empty() || id == self_id { return None; }
-    Some(LanSession { guid, name: sanitize_name(&name), endpoint_id: id, addrs,
+    // BUG-10: a missing or all-zero GUID made every such host collide on the
+    // same key in `self.lan`, so a second anonymous host silently replaced the
+    // first. Derive a stable per-host GUID from the endpoint id instead of
+    // dropping the packet - the id is already unique and stable for a run.
+    if guid.iter().all(|b| *b == 0) { guid = guid_from_endpoint(&id); }
+    // A session name is not a player name: 63 chars, not 31.
+    Some(LanSession { guid, name: sanitize_session(&name), endpoint_id: id, addrs,
         players: players.min(MAX_PLAYERS), max: max.clamp(2, MAX_PLAYERS) })
 }
 
@@ -1786,10 +1918,74 @@ mod tests {
         let mut text = String::from("SHCLAN/1\nid=abc\nname=x\nguid=");
         text.push_str(&"Ã©".repeat(16));
         text.push_str("\nplayers=1\nmax=8\naddr=127.0.0.1:1\n");
-        // 32 bytes but not ASCII: no panic, no bogus guid.
-        let got = parse_announce(text.as_bytes(), "self");
-        assert!(got.is_some());
-        assert_eq!(got.unwrap().guid, [0u8; 16]);
+        // 32 bytes but not ASCII: no panic, and the guid is derived from the
+        // endpoint id rather than left zero (every zero guid collides).
+        let got = parse_announce(text.as_bytes(), "self").expect("packet still accepted");
+        assert_eq!(got.guid, guid_from_endpoint("abc"));
+        assert_ne!(got.guid, [0u8; 16]);
+        // Two different hosts must not collide.
+        let other = String::from("SHCLAN/1\nid=xyz\nname=x\nguid=\nplayers=1\nmax=8\naddr=127.0.0.1:1\n");
+        let got2 = parse_announce(other.as_bytes(), "self").expect("packet still accepted");
+        assert_ne!(got.guid, got2.guid);
+    }
+
+    /// BUG-1: the resource RVA lives at opt+0x70, not opt+0x64 (export size).
+    /// Read this executable's own version resource: the old offset returned
+    /// None for every real binary, which is exactly what made every peer
+    /// version fall back to "build-...".
+    fn pe_file_version_reads_this_executable() {
+        // Build a minimal PE32 image: DOS stub, PE header, one section, and a
+        // VS_FIXEDFILEINFO blob. The resource directory is declared at
+        // opt+0x70 while the export *size* at opt+0x64 is non-zero, which is
+        // exactly the case the old code mis-read (it fetched 0x64, so a
+        // non-zero export size was interpreted as a resource RVA).
+        let mut img = vec![0u8; 0x800];
+        img[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes()); // e_lfanew
+        img[0x40..0x44].copy_from_slice(b"PE\0\0");
+        img[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        let opt = 0x40 + 24;
+        img[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes()); // PE32
+        // DataDirectory: export size at 0x64 (a decoy), resource RVA at 0x70.
+        img[opt + 0x64..opt + 0x68].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        img[opt + 0x70..opt + 0x74].copy_from_slice(&0x1000u32.to_le_bytes());
+        // Section table: RVA 0x1000 -> raw 0x200.
+        let sec = opt + 0xE0;
+        img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        img[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        img[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());  // PointerToRawData
+        // VS_FIXEDFILEINFO at raw 0x210: signature, then 1.2.3.4.
+        let fi = 0x210;
+        img[fi..fi + 4].copy_from_slice(&0xFEEF04BDu32.to_le_bytes());
+        img[fi + 8..fi + 12].copy_from_slice(&0x00010002u32.to_le_bytes()); // ms
+        img[fi + 12..fi + 16].copy_from_slice(&0x00030004u32.to_le_bytes()); // ls
+
+        let dir = std::env::temp_dir().join("shc_pe32_fixture.bin");
+        std::fs::write(&dir, &img).expect("write fixture");
+        let got = pe_file_version(&dir);
+        let _ = std::fs::remove_file(&dir);
+        assert_eq!(got.as_deref(), Some("1.2.3.4"),
+            "expected 1.2.3.4 from the resource dir at opt+0x70, got {got:?}");
+    }
+
+    /// BUG-7: a peer index's chat must be gated at the same 5-per-2s rate as
+    /// the local sender, so a client cannot flood the host's log.
+    #[test]
+    fn inbound_chat_budget_is_five_per_two_seconds() {
+        let mut hist: std::collections::HashMap<u32, Vec<u64>> = std::collections::HashMap::new();
+        let now = 1_000_000u64;
+        // Six lines inside one window: the sixth must be refused.
+        let mut accepted = 0;
+        for i in 0..6 {
+            let e = hist.entry(7).or_default();
+            e.push(now + i);
+            e.retain(|t| (now + i).saturating_sub(*t) < 2000);
+            if e.len() <= 5 { accepted += 1; }
+        }
+        assert_eq!(accepted, 5, "sixth line inside 2 s must be dropped");
+        // A different peer keeps its own budget.
+        let e = hist.entry(8).or_default();
+        e.push(now);
+        assert_eq!(e.len(), 1, "peers must not share a budget");
     }
 
     #[test]

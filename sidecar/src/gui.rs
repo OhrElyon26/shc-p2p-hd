@@ -101,6 +101,12 @@ impl Gui {
                 ui.label(egui::RichText::new("Name:").strong());
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.display_name).desired_width(200.0));
                 if resp.changed() { self.first_run_name = false; }
+                // BUG-8: the first-run prompt commits on Enter or focus loss;
+                // this field only committed on the Save button, so typing a
+                // name and clicking away silently discarded it.
+                let done = resp.lost_focus()
+                    || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if done { self.save_name(); }
                 if ui.button("Save").clicked() { self.save_name(); }
             });
             ui.add_space(10.0);
@@ -331,7 +337,12 @@ impl Gui {
             }
             if ui.button("Retry").clicked() { self.app.send_cmd(Cmd::Retry); }
             if ui.button("Open logs folder").clicked() {
-                let p = s.log_path.clone();
+                // BUG-10: log_path is the .log *file*; passing it to explorer
+                // launched the file's default handler instead of the folder.
+                let p = std::path::Path::new(&s.log_path)
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
                 let _ = std::process::Command::new("explorer").arg(p).spawn();
             }
         });

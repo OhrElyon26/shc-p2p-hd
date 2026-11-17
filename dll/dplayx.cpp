@@ -7,7 +7,7 @@
 //   * Server-thread-free COM: every method runs on the game thread; a single
 //     receive thread only fills a queue, so no COM call ever blocks on I/O.
 //   * All transport lives in the Rust sidecar; this DLL speaks SCDP over
-//     127.0.0.1 UDP only (9000 out, 9001 in).
+//     127.0.0.1 UDP only (47631 out, 47632 in).
 #define WIN32_LEAN_AND_MEAN
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include <winsock2.h>
@@ -20,6 +20,10 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+// IMP-3: both queues are drained from the front under load (every received
+// packet, every queued message). std::vector's erase(begin()) shifts the whole
+// buffer, which is O(n) per pop; std::deque is O(1).
+#include <deque>
 #include <atomic>
 #include <new>
 #include <cstdlib>
@@ -205,6 +209,13 @@ struct Buf {
     /// Write a game (ANSI) string onto the UTF-8 wire.
     void str16(const std::string& s) {
         std::string u = AnsiToUtf8(s);
+        // BUG-9: the wire length is a u16, so a >64 KiB name would wrap and
+        // desync the whole frame. Truncate on a UTF-8 boundary.
+        if (u.size() > 0xFFFF) {
+            size_t cut = 0xFFFF;
+            while (cut > 0 && ((unsigned char)u[cut] & 0xC0) == 0x80) --cut;
+            u.resize(cut);
+        }
         u16((uint16_t)u.size());
         bytes(u.data(), u.size());
     }
@@ -306,6 +317,12 @@ public:
         m_q.clear();
     }
 
+    /// BUG-10: teardown safe to run under the loader lock. DllMain runs with
+    /// the loader lock held, so it must never WaitForSingleObject on a thread
+    /// that could take that same lock. Signal the loop and let the OS reclaim
+    /// the sockets when the process exits.
+    void RequestStop() { m_run.store(false); }
+
     void Send(uint8_t type, const void* data, size_t len) {
         if (m_out == INVALID_SOCKET || len > 60012) return;
         ScdpHeader h{};
@@ -332,7 +349,7 @@ public:
         if (!m_csInit) return false;
         EnterCriticalSection(&m_cs);
         bool got = false;
-        if (!m_q.empty()) { ev = std::move(m_q.front()); m_q.erase(m_q.begin()); got = true; }
+        if (!m_q.empty()) { ev = std::move(m_q.front()); m_q.pop_front(); got = true; }
         LeaveCriticalSection(&m_cs);
         return got;
     }
@@ -393,7 +410,7 @@ private:
     CRITICAL_SECTION m_cs;
     bool m_csInit = false;
     bool m_wsaInit = false;
-    std::vector<BridgeEvent> m_q;
+    std::deque<BridgeEvent> m_q;
 };
 
 // ---------------------------------------------------------------------------
@@ -436,10 +453,12 @@ struct DpObject {
     DpState state = DpState::Idle;
     int selfIndex = 0;
     bool selfIndexKnown = false;
+    // BUG-5: true once a kSessions reply lands after the latest kListSessions.
+    bool sessionsUpdated = false;
     std::string endpointId;
 
     std::vector<PlayerInfo> players;
-    std::vector<Msg> inbox;
+    std::deque<Msg> inbox;
     std::vector<SessionInfo> sessions;
 
     DPSESSIONDESC2 session{};
@@ -562,6 +581,22 @@ bool SafeCopyOut(void* dst, const void* src, DWORD n) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+/// BUG-9: DpObject state (players/inbox/sessions) is touched from the game's
+/// worker threads as well as its main thread, and the struct's CRITICAL_SECTION
+/// was initialized but never taken. Lock at every entry point that reads or
+/// writes that state. `Lock` is recursive, so a nested EnsurePoll that pumps
+/// events into the same vectors is still safe.
+struct DpLock {
+    CRITICAL_SECTION* cs;
+    bool held;
+    explicit DpLock(DpObject* o) : cs(o && o->csInit ? &o->cs : nullptr), held(false) {
+        if (cs) { EnterCriticalSection(cs); held = true; }
+    }
+    ~DpLock() { if (held) LeaveCriticalSection(cs); }
+    DpLock(const DpLock&) = delete;
+    DpLock& operator=(const DpLock&) = delete;
+};
+
 PlayerInfo* FindPlayer(DpObject* o, DPID id) {
     for (auto& p : o->players) if (p.id == id) return &p;
     return nullptr;
@@ -672,6 +707,12 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
         PlayerInfo previousLocal{};
         bool hadLocal = false;
         for (auto& p : o->players) { if (p.local) { previousLocal = p; hadLocal = true; break; } }
+        // BUG-3: selfIndex only becomes trustworthy once a JOIN reply assigns
+        // it. Before that it is 0, so SelfId() is 1 - the host's DPID - and a
+        // player the game created up front carries that id with local=true.
+        // Trusting that id below tagged the *host* as us, and Send() then
+        // looped host-bound traffic straight back into our own inbox.
+        bool hadKnownLocal = hadLocal && o->selfIndexKnown;
         o->selfIndex = (int)selfIdx;
         o->selfIndexKnown = true;
         o->joinFailed = (status != 0);
@@ -681,8 +722,9 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
             Log("bridge: joined status=%u (failed)", status);
             break;
         }
-        // Merge: keep a locally created player (it carries the game's name and
-        // the local flag); mark the entry for our own index as local.
+        // Merge the host's roster with what the game already created locally.
+        // The local entry carries the display name the game chose, so reuse it
+        // for the slot we were just assigned (BUG-3).
         std::vector<PlayerInfo> merged;
         for (uint32_t i = 0; i < count && r.ok; ++i) {
             uint32_t idx = r.u32();
@@ -693,10 +735,10 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
             p.id = id;
             p.name = name;
             p.host = (idx == 0);
-            p.local = ((int)idx == o->selfIndex);
-            if (PlayerInfo* old = FindPlayer(o, id)) {
-                if (old->local) { p.local = true; p.name = old->name; }
-            }
+            p.local = ((int)idx == (int)selfIdx);
+            // The player the game created up front owns the display name it
+            // chose; carry it onto whatever slot we were really assigned.
+            if (p.local && !previousLocal.name.empty()) p.name = previousLocal.name;
             merged.push_back(p);
         }
         std::string sessName = r.str16();
@@ -705,7 +747,9 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
             uint16_t maxPlayers = r.u16();
             if (maxPlayers >= 2 && maxPlayers <= 8) o->maxPlayers = maxPlayers;
         }
-        if (hadLocal && !FindIn(merged, previousLocal.id)) merged.push_back(previousLocal);
+        // Only re-append the old local entry when its id was real. Appending
+        // the pre-join placeholder would add a phantom duplicate of the host.
+        if (hadKnownLocal && !FindIn(merged, previousLocal.id)) merged.push_back(previousLocal);
         o->players = merged;
         o->state = DpState::Joined;
         o->hostReady = true;
@@ -728,6 +772,7 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
             if (!r.ok) break;
             o->sessions.push_back(std::move(s));
         }
+        o->sessionsUpdated = true;
         Log("bridge: session list count=%zu", o->sessions.size());
         break;
     }
@@ -877,7 +922,7 @@ ULONG STDMETHODCALLTYPE Release(DpObject* o) {
 HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DpObject* o, DPID, DPID) { EnsurePoll(o); return S_OK; }
 HRESULT STDMETHODCALLTYPE Close(DpObject* o) {
     if (!o) return DPERR_INVALIDOBJECT;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     bool wasActive = (o->state == DpState::Hosting || o->state == DpState::Joined ||
                       o->state == DpState::Joining);
     o->state = DpState::Closed;
@@ -895,13 +940,20 @@ HRESULT STDMETHODCALLTYPE Close(DpObject* o) {
 }
 
 HRESULT STDMETHODCALLTYPE CreateGroup(DpObject* o, LPDPID pid, LPDPNAME, LPVOID, DWORD, DWORD) {
-    EnsurePoll(o);
-    if (pid) *pid = 256 + (DPID)o->players.size();
+    if (!o) return DPERR_INVALIDOBJECT;
+    DpLock lk(o); EnsurePoll(o);
+    // BUG-10: 256 + players.size() collides as soon as a player leaves -
+    // the count drops and the next group reuses a live id. lastGroupId is a
+    // monotonic counter, so every group keeps its own id.
+    DPID id = (DPID)(++o->lastGroupId);
+    if (id == 0) id = (DPID)(++o->lastGroupId); // never hand out 0
+    if (pid) *pid = id;
+    Log("CreateGroup id=%lu", (unsigned long)id);
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE CreatePlayer(DpObject* o, LPDPID pid, LPDPNAME name, HANDLE, LPVOID, DWORD, DWORD) {
     if (!o) return DPERR_INVALIDOBJECT;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     DPID id = SelfId(o);
     std::string nm = "Player";
     if (name && name->lpszShortNameA) nm = name->lpszShortNameA;
@@ -927,7 +979,7 @@ HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DpObject*, DPID, DPID) { return 
 HRESULT STDMETHODCALLTYPE DestroyGroup(DpObject*, DPID) { return S_OK; }
 HRESULT STDMETHODCALLTYPE DestroyPlayer(DpObject* o, DPID id) {
     if (!o) return DPERR_INVALIDOBJECT;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     for (size_t i = 0; i < o->players.size(); ++i) {
         if (o->players[i].id == id) { o->players.erase(o->players.begin() + i); return S_OK; }
     }
@@ -945,7 +997,7 @@ HRESULT STDMETHODCALLTYPE EnumGroups(DpObject*, LPGUID, LPDPENUMPLAYERSCALLBACK2
 
 HRESULT STDMETHODCALLTYPE EnumPlayers(DpObject* o, LPGUID, LPDPENUMPLAYERSCALLBACK2 cb, LPVOID ctx, DWORD flags) {
     if (!o || !cb) return DPERR_INVALIDPARAM;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     std::vector<PlayerInfo> snap = o->players; // callback may pump events (N-02)
     for (auto& p : snap) {
         if ((flags & DPENUMPLAYERS_LOCAL) && !p.local) continue;
@@ -971,6 +1023,10 @@ HRESULT STDMETHODCALLTYPE EnumSessions(DpObject* o, LPDPSESSIONDESC2, DWORD time
     DWORD wait = timeout ? timeout : 300;
     if (wait < 150) wait = 150;      // still allow one bridge round trip
     if (wait > 5000) wait = 5000;    // never hang the game thread
+    // BUG-5: the list is a cache filled by kSessions. Without clearing the
+    // "fresh" flag first, an earlier scan's results satisfied the early-exit
+    // test below and the game was offered a host that had already gone away.
+    o->sessionsUpdated = false;
     o->bridge.Send(kListSessions, nullptr, 0);
     for (DWORD waited = 0; waited < wait; waited += 10) {
         Sleep(10);
@@ -980,7 +1036,7 @@ HRESULT STDMETHODCALLTYPE EnumSessions(DpObject* o, LPDPSESSIONDESC2, DWORD time
         if (waited && waited % 250 == 0) o->bridge.Send(kListSessions, nullptr, 0);
         // Sessions are already on hand and the bridge has had a fair chance:
         // return early instead of burning the caller's whole timeout.
-        if (waited >= 100 && !o->sessions.empty()) break;
+        if (waited >= 100 && o->sessionsUpdated) break;
     }
     if (o->sessions.empty()) return DPERR_NOSESSIONS;
     DWORD t = timeout;
@@ -1014,6 +1070,9 @@ void FillCaps(DpObject* o, LPDPCAPS c) {
 }
 
 HRESULT STDMETHODCALLTYPE GetCaps(DpObject* o, LPDPCAPS caps, DWORD flags) {
+    // No DpLock here: MSVC forbids mixing __try with a C++ object that has a
+    // destructor (C2712). EnsurePoll only pumps the event queue under the
+    // bridge's own lock, and the SEH blocks below already contain a fault.
     EnsurePoll(o);
     if (!caps) {
         // C2: the game passes a stack address in dwFlags; always write the
@@ -1239,10 +1298,10 @@ HRESULT STDMETHODCALLTYPE Open(DpObject* o, LPDPSESSIONDESC2 sd, DWORD flags) {
 HRESULT STDMETHODCALLTYPE Receive(DpObject* o, LPDPID from, LPDPID to, DWORD flags,
                                   LPVOID data, LPDWORD size) {
     if (!o || !size) return DPERR_INVALIDPARAM;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     size_t pick = (size_t)-1;
     for (size_t i = 0; i < o->inbox.size(); ++i) {
-        Msg& m = o->inbox[i];
+        Msg& m = o->inbox[i];  // deque: random access, non-contiguous
         if ((flags & DPRECEIVE_FROMPLAYER) && from && *from != m.from) continue;
         if ((flags & DPRECEIVE_TOPLAYER) && to && *to != m.to) continue;
         pick = i;
@@ -1250,10 +1309,14 @@ HRESULT STDMETHODCALLTYPE Receive(DpObject* o, LPDPID from, LPDPID to, DWORD fla
     }
     if (pick == (size_t)-1) return DPERR_NOMESSAGES;
     Msg& m = o->inbox[pick];
-    if (!data) { *size = (DWORD)m.data.size(); return DPERR_BUFFERTOOSMALL; }
-    if (*size < m.data.size()) { *size = (DWORD)m.data.size(); return DPERR_BUFFERTOOSMALL; }
-    memcpy(data, m.data.data(), m.data.size());
-    *size = (DWORD)m.data.size();
+    DWORD need = (DWORD)m.data.size();
+    DWORD avail = 0;
+    bool have = SafeReadSize(size, &avail);
+    // BUG-9: *size comes from the game. Dereferencing it and memcpy-ing into
+    // `data` unguarded turned a bad size into a fault inside our DLL.
+    if (!data || !have || avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
+    if (!SafeCopyOut(data, m.data.data(), need)) { SafeWriteSize(size, need); return DPERR_INVALIDPARAM; }
+    SafeWriteSize(size, need);
     if (m.from == DPID_SYSMSG && m.data.size() >= sizeof(DWORD)) {
         DWORD t = *(DWORD*)data;
         if (t == DPSYS_CREATEPLAYERORGROUP) {
@@ -1270,7 +1333,7 @@ HRESULT STDMETHODCALLTYPE Receive(DpObject* o, LPDPID from, LPDPID to, DWORD fla
     }
     if (from) *from = m.from;
     if (to) *to = (m.from == DPID_SYSMSG) ? SelfId(o) : m.to;
-    if (!(flags & DPRECEIVE_PEEK)) o->inbox.erase(o->inbox.begin() + pick);
+    if (!(flags & DPRECEIVE_PEEK)) o->inbox.erase(o->inbox.begin() + pick);  // O(n) to the nearer end
     return S_OK;
 }
 
@@ -1278,7 +1341,7 @@ HRESULT STDMETHODCALLTYPE Send(DpObject* o, DPID from, DPID to, DWORD flags, LPV
     if (!o) return DPERR_INVALIDOBJECT;
     if (size && !data) return DPERR_INVALIDPARAM;
     if (size > 60000 - 12) return DPERR_SENDTOOBIG;
-    EnsurePoll(o);
+    DpLock lk(o); EnsurePoll(o);
     if (!o->bridgeStarted) return DPERR_NOCONNECTION;
     if (o->state != DpState::Hosting && o->state != DpState::Joined && o->state != DpState::Joining)
         { Log("Send in state %d returns NOCONNECTION", (int)o->state); return DPERR_NOCONNECTION; }
@@ -1367,7 +1430,11 @@ HRESULT STDMETHODCALLTYPE SendChatMessage(DpObject*, DPID, DPID, DWORD, LPVOID) 
 HRESULT STDMETHODCALLTYPE SetGroupConnectionSettings(DpObject*, DWORD, DPID, LPVOID) { return S_OK; }
 HRESULT STDMETHODCALLTYPE StartSession(DpObject* o, DWORD, DPID) {
     if (!o) return DPERR_INVALIDOBJECT;
-    o->state = DpState::Joined;
+    // BUG-4: a host also calls StartSession. Unconditionally overwriting the
+    // state with Joined made GetCaps drop DPCAPS_ISHOST, so the game believed
+    // it was a client and never offered its own session to other players.
+    if (o->state != DpState::Hosting) o->state = DpState::Joined;
+    Log("StartSession state=%d", (int)o->state);
     return S_OK;
 }
 HRESULT STDMETHODCALLTYPE GetGroupFlags(DpObject*, DPID, LPDWORD flags) {
@@ -1442,7 +1509,9 @@ DpObject* CreateObject() {
     DpObject* o = new (std::nothrow) DpObject();
     if (!o) return nullptr;
     o->vtbl = &g_vtbl;
-    InitializeCriticalSection(&o->cs);
+    // Recursive: an entry point holding the lock may call EnsurePoll, which
+    // pumps events that themselves touch the same state (BUG-9).
+    InitializeCriticalSectionAndSpinCount(&o->cs, 0x400);
     o->csInit = true;
     wchar_t cfgW[MAX_PATH];
     swprintf_s(cfgW, L"%s\\dplayx.cfg", g_moduleDirW);
@@ -1603,7 +1672,19 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         break;
     }
     case DLL_PROCESS_DETACH:
-        if (reserved == nullptr && g_obj) g_obj->bridge.Stop();
+        // BUG-10: DllMain runs under the loader lock, and Bridge::Stop waits
+        // up to 2 s for the receive thread. If that thread ever touched a
+        // loader-owned object (it does not today, but FreeLibrary on another
+        // thread would deadlock) the process hangs. Only do the blocking
+        // teardown when the DLL is being unloaded explicitly; on process
+        // exit the OS reclaims the sockets anyway.
+        if (g_obj) {
+            g_obj->bridge.RequestStop();
+            // reserved != nullptr means the process is exiting: the loader
+            // lock is held and Bridge::Stop would wait on the receive thread.
+            // Let the OS reclaim the sockets instead of risking a deadlock.
+            if (reserved == nullptr) g_obj->bridge.Stop();
+        }
         Log("dplayx.dll detached");
         CloseLogFile();
         break;

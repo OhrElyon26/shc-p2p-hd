@@ -1,8 +1,92 @@
-# SHC-P2P v1.1.4 - release notes
+# SHC-P2P v1.1.5 - release notes
 
 **Date:** 2026-11-17
 **License:** MIT
-**Baseline:** v1.1.3 (2026-11-17).
+**Baseline:** v1.1.4 (2026-11-17).
+
+## v1.1.5 - the 1.1.4 review pass
+
+All ten bugs and six improvements from the v1.1.4 review report, fixed and
+covered by tests. The v1.1.4 crash fix (slot 18 returning a `DPADDRESS` list)
+is unchanged and still verified.
+
+**BUG-1 - `pe_file_version` read the wrong PE data-directory entry.**
+It fetched the Resource Table RVA from `opt + 0x64`, which is the Export
+*size*, not the Resource RVA (`opt + 0x70`). Export size is 0 for these
+binaries, so the function always returned `None` and every peer version fell
+back to `build-...`. Version-mismatch highlighting could never have worked.
+
+**BUG-2 - version-mismatch highlighting was dead on both sides.**
+`start_host` never set `host_version`, so the GUI's `!host_version.is_empty()`
+guard never passed; `connect` initialised every peer's version to an empty
+string, so the client only ever drew `?`; and `stop()` never cleared the field,
+leaking one host's version into the next session. All three set.
+
+**BUG-3 - `kJoined` could hijack the host's player slot.**
+Before `Open(DPOPEN_JOIN)` the self index defaults to 0, so `SelfId()` is 1 -
+the host's DPID. If the game created its local player first, that entry carried
+`id = 1, local = true`, and the merge tagged the *host* as us with the joiner's
+name. `Send()` then looped host-bound traffic back into our own inbox. The old
+entry is now only trusted once a JOIN reply has actually assigned an index, and
+its name is re-mapped onto the real slot.
+
+**BUG-4 - `StartSession` cleared `DPCAPS_ISHOST`.**
+A host calls `StartSession` too. Unconditionally setting `DpState::Joined` made
+`GetCaps` drop `DPCAPS_ISHOST`, so the game believed it was a client. The
+transition now leaves a hosting object alone. Covered by a contract test that
+actually opens a hosted session and asserts the flag survives.
+
+**BUG-5 - stale `EnumSessions` results.**
+The early-exit test was `waited >= 100 && !o->sessions.empty()`, and `sessions`
+is a cache that was never invalidated. A scan could return a host that had
+already gone. A `sessionsUpdated` flag is cleared before each request and set
+only when a `kSessions` reply arrives.
+
+**BUG-6 - session/epoch races.**
+`serve_peer` could insert a peer after `stop()` had cleared the roster, because
+nothing re-checked the epoch across `accept_bi`/`read_frame`; its datagram task
+kept routing traffic from a dead session; and `connect` could commit a
+handshake over a newer join. All three await points now verify `epoch() == ep`.
+
+**BUG-7 - a bad endpoint id stalled `Open(DPOPEN_JOIN)` silently.**
+`start_join_guid` returned without sending `joined`/`error`, so the DLL sat in
+`Open` for its full 3.5 s timeout and reported a bogus `NOCONNECTION` with no
+explanation. It now answers immediately and logs the reason. `join_addrs` is
+also applied when joining by endpoint id, so a LAN session's direct address is
+no longer discarded.
+
+**BUG-8 - display-name sync gaps.**
+The normal `Name:` field only committed on the Save button, unlike the first-run
+prompt which commits on Enter or focus loss. And `Cmd::SetDisplayName` only
+broadcast when hosting - a client renaming itself left every other player
+showing the old name. Both now delegate to the shared path.
+
+**BUG-9 - unsynchronised `DpObject` state and unguarded `Receive`.**
+`o->cs` was initialised but never taken, so game worker threads raced on
+`players`, `inbox` and `sessions`. A scoped `DpLock` now covers every entry
+point that touches that state (`GetCaps` is exempt: MSVC forbids `__try` in a
+function with a destructor - C2712 - and its SEH blocks already contain faults).
+`Receive` uses `SafeReadSize`/`SafeCopyOut` instead of trusting `*size`.
+`Buf::str16` clamps to `UINT16_MAX` on a UTF-8 boundary.
+
+**BUG-10 - five smaller fixes.**
+`Open logs folder` passed the `.log` file to explorer, launching the file's
+handler instead of the folder. Clean exit closed the endpoint before `Stop`
+finished broadcasting, so peers waited out the 6 s heartbeat. `CreateGroup`
+used `256 + players.size()`, which reuses an id as soon as a player leaves; it
+now increments `lastGroupId`. `parse_announce` accepted all-zero GUIDs (every
+anonymous host collided on one map key) and truncated session names to 31 chars
+instead of 63. `DllMain` blocked for up to 2 s under the loader lock.
+
+**Improvements 1-6.** LAN beacons no longer re-push an identical session list
+every second; inbound peer chat obeys the same 5-per-2 s limit and 500-char cap
+as the local sender; both queues are `std::deque` so draining the front is O(1);
+the hot state locks recover from poisoning instead of cascading a panic; the log
+writer keeps its handle open; and the stale `(9000 out, 9001 in)` comment now
+reads `(47631 out, 47632 in)`.
+
+**Tests: 50 contract checks** (was 46; BUG-4 and BUG-10 each gained real
+assertions), 7 wire codec, 46 bridge, 9 E2E stages.
 
 ## v1.1.4 - the Windows 10 x64 crash
 

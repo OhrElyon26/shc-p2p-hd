@@ -91,11 +91,17 @@ fn main() -> Result<()> {
     // GUI on the main thread; the tokio runtime keeps running in the background.
     let gui_app = application.clone();
     let result = gui::run(gui_app);
-    application.send_cmd(app::Cmd::Stop);
+    // BUG-10: Stop has to finish broadcasting F_SESSION_CLOSED before the
+    // endpoint closes, otherwise the close wins the race and every peer waits
+    // out the full 6 s heartbeat timeout instead of seeing a clean shutdown.
+    rt.block_on(async {
+        application.send_cmd(app::Cmd::Stop);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    let _ = application.send_cmd(app::Cmd::Quit);
     rt.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.close()).await;
     });
-    let _ = application.send_cmd(app::Cmd::Quit);
     result.map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
     drop(rt);
     Ok(())
