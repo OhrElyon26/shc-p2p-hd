@@ -183,7 +183,7 @@ an uninitialized size, did a bad allocation and crashed (access violation).
 | `shc-p2p.exe` | 10,015,232 (9.6 MiB) |
 | `shc-p2p-x64.exe` | 12,148,224 (11.6 MiB) |
 
-## Still open (tracked in STATUS.md)
+## Still open (from the 1.0.4 review, none fixed since)
 
 N-03 (loopback bridge is still UDP; guaranteed traffic can drop silently under
 burst), N-11 (ANSI/UTF-8 name conversion), N-16 (EnumSessions 300 ms wait /

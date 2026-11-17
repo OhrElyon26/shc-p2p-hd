@@ -185,6 +185,12 @@ void MakeGuid(GUID& g) {
 // ---------------------------------------------------------------------------
 // Byte buffer helpers (little-endian)
 // ---------------------------------------------------------------------------
+// Wire strings are UTF-8; the game passes ANSI (CP_ACP). The conversion lives
+// in dll/wire_codec.h so tests can compile the exact shipped code (N-11).
+#include "wire_codec.h"
+using shcwire::AnsiToUtf8;
+using shcwire::Utf8ToAnsi;
+
 struct Buf {
     std::vector<uint8_t> b;
     void u8(uint8_t v) { b.push_back(v); }
@@ -196,7 +202,12 @@ struct Buf {
         const uint8_t* q = (const uint8_t*)p;
         b.insert(b.end(), q, q + n);
     }
-    void str16(const std::string& s) { u16((uint16_t)s.size()); bytes(s.data(), s.size()); }
+    /// Write a game (ANSI) string onto the UTF-8 wire.
+    void str16(const std::string& s) {
+        std::string u = AnsiToUtf8(s);
+        u16((uint16_t)u.size());
+        bytes(u.data(), u.size());
+    }
 };
 
 struct Rd {
@@ -216,11 +227,13 @@ struct Rd {
                      ((uint32_t)p[off + 2] << 16) | ((uint32_t)p[off + 3] << 24);
         off += 4; return v;
     }
+    /// Read a UTF-8 wire string back into the game's ANSI encoding.
     std::string str16() {
         uint16_t l = u16();
         if (!need(l)) return std::string();
         std::string s((const char*)p + off, (const char*)p + off + l);
-        off += l; return s;
+        off += l;
+        return Utf8ToAnsi(s);
     }
 };
 
@@ -240,10 +253,13 @@ public:
             LogWarn("bridge: WSAStartup failed %d", WSAGetLastError());
             return false;
         }
+        m_wsaInit = true;
         m_out = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         m_in = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (m_out == INVALID_SOCKET || m_in == INVALID_SOCKET) {
             LogWarn("bridge: socket() failed %d", WSAGetLastError());
+            // Cleanup must not depend on the listener path having started.
+            CloseSockets();
             return false;
         }
         m_sidecar.sin_family = AF_INET;
@@ -259,6 +275,10 @@ public:
             local.sin_addr.s_addr = inet_addr("127.0.0.1");
             if (bind(m_in, (sockaddr*)&local, sizeof(local)) == SOCKET_ERROR) {
                 LogWarn("bridge: bind 127.0.0.1:%u failed %d", (unsigned)m_inPort, WSAGetLastError());
+                // A failed bind used to leak both sockets and the WSA refcount,
+                // so every retry burned two handles (Start is retried on each
+                // Open attempt).
+                CloseSockets();
                 return false;
             }
             InitializeCriticalSection(&m_cs);
@@ -275,13 +295,15 @@ public:
     }
 
     void Stop() {
-        if (!m_run.exchange(false)) return;
+        // Clear the run flag, but never return early: a partial Start (bind
+        // failed) still owns sockets and a WSA refcount that have to be
+        // released. Every step below is idempotent.
+        m_run.store(false);
         if (m_thread) { WaitForSingleObject(m_thread, 2000); CloseHandle(m_thread); m_thread = nullptr; }
-        if (m_in != INVALID_SOCKET) closesocket(m_in);
-        if (m_out != INVALID_SOCKET) closesocket(m_out);
-        m_in = m_out = INVALID_SOCKET;
-        WSACleanup();
+        CloseSockets();
         if (m_csInit) { DeleteCriticalSection(&m_cs); m_csInit = false; }
+        // Pop() must not touch the deleted critical section afterwards.
+        m_q.clear();
     }
 
     void Send(uint8_t type, const void* data, size_t len) {
@@ -320,6 +342,14 @@ public:
 
 private:
     static DWORD WINAPI ThreadEntry(LPVOID self) { ((Bridge*)self)->Loop(); return 0; }
+
+    /// Release both sockets and drop the WSA refcount exactly once. Safe to
+    /// call from Start's failure paths and from Stop.
+    void CloseSockets() {
+        if (m_in != INVALID_SOCKET) { closesocket(m_in); m_in = INVALID_SOCKET; }
+        if (m_out != INVALID_SOCKET) { closesocket(m_out); m_out = INVALID_SOCKET; }
+        if (m_wsaInit) { WSACleanup(); m_wsaInit = false; }
+    }
 
     void Loop() {
         timeval tv{0, 100000};
@@ -362,6 +392,7 @@ private:
     std::atomic<bool> m_run{false};
     CRITICAL_SECTION m_cs;
     bool m_csInit = false;
+    bool m_wsaInit = false;
     std::vector<BridgeEvent> m_q;
 };
 
@@ -501,6 +532,22 @@ bool g_vtblInit = false;
 // ---------------------------------------------------------------------------
 // Player helpers
 // ---------------------------------------------------------------------------
+/// Read a caller-supplied size pointer without letting a bad address fault the
+/// game. The retail game has been observed passing a stack address rather than
+/// a `DWORD*` for these out-params, so every `*size` access is SEH-guarded.
+bool SafeReadSize(LPDWORD size, DWORD* out) {
+    if (!size) return false;
+    __try { *out = *size; return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+/// Write a required size back through a caller-supplied pointer, same guard.
+void SafeWriteSize(LPDWORD size, DWORD value) {
+    if (!size) return;
+    __try { *size = value; }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 PlayerInfo* FindPlayer(DpObject* o, DPID id) {
     for (auto& p : o->players) if (p.id == id) return &p;
     return nullptr;
@@ -764,8 +811,12 @@ void HandleEvent(DpObject* o, BridgeEvent& ev) {
 void EnsurePoll(DpObject* o) {
     if (!o) return;
     BridgeEvent ev;
+    // Drain generously: the bridge queue holds up to 4096 events, and a game
+    // frame can deliver a burst of DATA. The old 256 cap left a backlog that
+    // Receive() then reported as DPERR_NOMESSAGES, so the game under-read its
+    // own traffic after a spike.
     int guard = 0;
-    while (guard++ < 256 && o->bridge.Pop(ev)) HandleEvent(o, ev);
+    while (guard++ < 4096 && o->bridge.Pop(ev)) HandleEvent(o, ev);
     // Resend HELLO until the sidecar acknowledges (N-31): the game may start
     // before the sidecar, and HELLO used to be sent exactly once.
     if (!o->helloAck && o->bridgeStarted) {
@@ -899,8 +950,24 @@ HRESULT STDMETHODCALLTYPE EnumSessions(DpObject* o, LPDPSESSIONDESC2, DWORD time
                                        LPDPENUMSESSIONSCALLBACK2 cb, LPVOID ctx, DWORD) {
     if (!o) return DPERR_INVALIDOBJECT;
     if (!cb) return DPERR_INVALIDPARAM;
+    // N-16: DirectPlay blocks EnumSessions for the caller's dwTimeout while it
+    // enumerates. The old code always slept 300 ms and never looked at the
+    // parameter, so a caller asking for a long scan got a spurious
+    // DPERR_NOSESSIONS, and one asking for a short scan still stalled.
+    DWORD wait = timeout ? timeout : 300;
+    if (wait < 150) wait = 150;      // still allow one bridge round trip
+    if (wait > 5000) wait = 5000;    // never hang the game thread
     o->bridge.Send(kListSessions, nullptr, 0);
-    for (int i = 0; i < 30; ++i) { Sleep(10); EnsurePoll(o); }
+    for (DWORD waited = 0; waited < wait; waited += 10) {
+        Sleep(10);
+        EnsurePoll(o);
+        // The request is one UDP datagram to the sidecar; re-ask so a single
+        // lost packet does not turn a live session into DPERR_NOSESSIONS.
+        if (waited && waited % 250 == 0) o->bridge.Send(kListSessions, nullptr, 0);
+        // Sessions are already on hand and the bridge has had a fair chance:
+        // return early instead of burning the caller's whole timeout.
+        if (waited >= 100 && !o->sessions.empty()) break;
+    }
     if (o->sessions.empty()) return DPERR_NOSESSIONS;
     DWORD t = timeout;
     std::vector<SessionInfo> snap = o->sessions; // callback may pump events (N-02)
@@ -976,21 +1043,24 @@ HRESULT STDMETHODCALLTYPE GetPlayerAddress(DpObject* o, DPID id, LPVOID data, LP
     PlayerInfo* p = (o ? FindPlayer(o, id) : nullptr);
     if (!p) {
         DWORD avail = 0;
-        bool have = false;
-        __try { if (size) { avail = *size; have = true; } } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        bool have = SafeReadSize(size, &avail);
         if (have && avail < sizeof(DPCAPS)) {
-            __try { *size = sizeof(DPCAPS); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            SafeWriteSize(size, sizeof(DPCAPS));
             return DPERR_BUFFERTOOSMALL;
         }
         FillCaps(o, (LPDPCAPS)data);
-        __try { if (size) *size = sizeof(DPCAPS); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        SafeWriteSize(size, sizeof(DPCAPS));
         return S_OK;
     }
     const DWORD need = 16;
     if (!size) return DPERR_INVALIDPARAM;
-    if (*size < need) { *size = need; return DPERR_BUFFERTOOSMALL; }
+    // Same hedge as the caps branch above: the game has been observed passing
+    // a stack address here, so never dereference `size` unguarded.
+    DWORD avail = 0;
+    bool have = SafeReadSize(size, &avail);
+    if (have && avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
     memset(data, 0, need);
-    *size = need;
+    SafeWriteSize(size, need);
     return S_OK;
 }
 
@@ -1024,7 +1094,9 @@ HRESULT STDMETHODCALLTYPE GetPlayerName(DpObject* o, DPID id, LPVOID data, LPDWO
     PlayerInfo* p = FindPlayer(o, id);
     if (!p) return DPERR_INVALIDPLAYER;
     DWORD need = (DWORD)(sizeof(DPNAME) + p->name.size() + 1);
-    if (!data || *size < need) { *size = need; return DPERR_BUFFERTOOSMALL; }
+    DWORD avail = 0;
+    bool have = SafeReadSize(size, &avail);
+    if (!data || !have || avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
     DPNAME* dn = (DPNAME*)data;
     memset(dn, 0, sizeof(*dn));
     dn->dwSize = sizeof(DPNAME);
@@ -1032,7 +1104,7 @@ HRESULT STDMETHODCALLTYPE GetPlayerName(DpObject* o, DPID id, LPVOID data, LPDWO
     memcpy(s, p->name.c_str(), p->name.size() + 1);
     dn->lpszShortNameA = s;
     dn->lpszLongNameA = s;
-    *size = need;
+    SafeWriteSize(size, need);
     return S_OK;
 }
 
@@ -1040,7 +1112,9 @@ HRESULT STDMETHODCALLTYPE GetSessionDesc(DpObject* o, LPVOID data, LPDWORD size)
     if (!o || !size) return DPERR_INVALIDPARAM;
     EnsurePoll(o);
     DWORD need = sizeof(DPSESSIONDESC2) + (DWORD)o->sessionName.size() + 1;
-    if (!data || *size < need) { *size = need; return DPERR_BUFFERTOOSMALL; }
+    DWORD avail = 0;
+    bool have = SafeReadSize(size, &avail);
+    if (!data || !have || avail < need) { SafeWriteSize(size, need); return DPERR_BUFFERTOOSMALL; }
     DPSESSIONDESC2 sd = o->session;
     sd.dwSize = sizeof(sd);
     sd.guidInstance = o->sessionGuid;
@@ -1051,7 +1125,7 @@ HRESULT STDMETHODCALLTYPE GetSessionDesc(DpObject* o, LPVOID data, LPDWORD size)
     sd.lpszSessionNameA = str;
     sd.lpszPasswordA = nullptr;
     memcpy(data, &sd, sizeof(sd));
-    *size = need;
+    SafeWriteSize(size, need);
     return S_OK;
 }
 

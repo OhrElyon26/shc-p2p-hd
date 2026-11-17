@@ -20,7 +20,8 @@ foreach ($f in 'README.md', 'LICENSE', 'RELEASE.md') {
 }
 
 $keep = @(
-    'dplayx.dll', 'contract_test.exe', 'shc-p2p.exe', 'shc-p2p-x64.exe',
+    'dplayx.dll', 'contract_test.exe', 'wire_codec_test.exe',
+    'shc-p2p.exe', 'shc-p2p-x64.exe',
     'README.md', 'LICENSE', 'RELEASE.md', 'SHA256SUMS.txt'
 )
 Get-ChildItem -LiteralPath $dist -Force |
@@ -32,6 +33,7 @@ $artifacts = @(
     'shc-p2p.exe',
     'shc-p2p-x64.exe',
     'contract_test.exe',
+    'wire_codec_test.exe',
     'README.md',
     'LICENSE',
     'RELEASE.md'
@@ -48,7 +50,13 @@ foreach ($a in $artifacts) {
 }
 
 $sums = Join-Path $dist 'SHA256SUMS.txt'
-Set-Content -LiteralPath $sums -Value ($lines -join "`n") -Encoding ASCII
+# Write the file byte-for-byte: Set-Content appends its own CRLF to the value,
+# which left a stray \r on the last line and made `sha256sum -c` report
+# "'RELEASE.md'$'\r': No such file or directory" for the final entry.
+[System.IO.File]::WriteAllText(
+    $sums,
+    (($lines -join "`n") + "`n"),
+    (New-Object System.Text.ASCIIEncoding))
 Write-Host "`nwrote $sums"
 
 $dll = (Get-Item (Join-Path $dist 'dplayx.dll')).Length

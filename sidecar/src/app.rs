@@ -28,6 +28,10 @@ const DLL_PORT: u16 = 47632;
 const LAN_DISCOVERY_PORT: u16 = 47630; // outside the game's 47624-47627 range
 const MAX_PLAYERS: u32 = 8; // host + 7 joiners
 const PEER_QUEUE: usize = 512;
+/// How long a guaranteed frame may wait for room in a peer's send queue
+/// before it is dropped and logged (N-03). Long enough to ride out a burst,
+/// short enough that one wedged peer cannot stall the whole broadcast loop.
+const RELIABLE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DATA: usize = 12 + 60_000; // SCDP envelope + DirectPlay payload limit
 fn reliable_only_default() -> bool {
     std::env::var("SHC_P2P_RELIABLE_ONLY").map(|v| v != "0").unwrap_or(true)
@@ -61,6 +65,33 @@ pub enum Quality { Unknown, Direct, Relayed }
 pub struct ChatLine { pub from: u32, pub name: String, pub text: String, pub ts_ms: u64 }
 
 const CHAT_MAX: usize = 200;
+
+/// Append one chat line to a state snapshot. Split out of `App::push_chat` so
+/// the mute / unread / cap rules are unit-testable without a live iroh endpoint.
+///
+/// A muted sender's line is still appended (the GUI renders it italicised);
+/// it just never raises the unread badge.
+pub fn apply_chat(s: &mut AppState, from: u32, name: &str, text: &str, ts_ms: u64) -> bool {
+    s.chat.push(ChatLine { from, name: name.to_string(), text: text.to_string(), ts_ms });
+    if s.chat.len() > CHAT_MAX {
+        let drop = s.chat.len() - CHAT_MAX;
+        s.chat.drain(0..drop);
+    }
+    if !s.chat_viewing && !s.chat_muted.contains(&from) && s.chat_unread < 999 {
+        s.chat_unread += 1;
+    }
+    true
+}
+
+/// The sender name to relay for a chat frame. `roster` is the host's own view
+/// of that peer index; the frame's name field is attacker-controlled, so it is
+/// only a fallback (N-04 for chat, mirroring the DATA stamping rule).
+pub fn resolve_chat_sender(roster: Option<&str>, claimed: &str) -> String {
+    match roster.map(str::trim) {
+        Some(n) if !n.is_empty() => n.to_string(),
+        _ => sanitize_name(claimed),
+    }
+}
 
 #[derive(Clone)]
 pub struct PeerView { pub index: u32, pub name: String, pub quality: Quality, pub rtt_ms: u16, pub version: String }
@@ -738,7 +769,14 @@ impl App {
                 F_CHAT => {
                     // Chat from a client: show it locally, then relay to every
                     // other peer stamped with the real sender index/name.
-                    if let Some((_from, name, text)) = parse_chat(&payload) {
+                    // The name inside the frame is attacker-controlled, so the
+                    // host stamps its own roster name instead (N-04 for chat).
+                    if let Some((_from, claimed, text)) = parse_chat(&payload) {
+                        let roster = {
+                            let map = self.peers.lock().await;
+                            map.get(&index).map(|p| p.name.clone())
+                        };
+                        let name = resolve_chat_sender(roster.as_deref(), &claimed);
                         self.push_chat(index, &name, &text);
                         let out = chat_payload(index, &name, &text);
                         self.relay_chat(index, &out, ep).await;
@@ -801,7 +839,7 @@ impl App {
     async fn broadcast(self: &Arc<Self>, kind: u16, payload: &[u8], except: Option<u32>) {
         let queue = self.peer_targets(except).await;
         let frame = encode_frame(kind, payload);
-        for (_, _, tx) in queue { let _ = tx.try_send(frame.clone()); }
+        for (_, _, tx) in queue { queue_reliable(&tx, frame.clone()).await; }
     }
 
     async fn peer_targets(&self, except: Option<u32>) -> Vec<(u32, iroh::endpoint::Connection, mpsc::Sender<Vec<u8>>)> {
@@ -812,6 +850,12 @@ impl App {
 
     /// Send a game payload, using a QUIC datagram when it is unreliable and
     /// fits, falling back to the ordered stream otherwise.
+    ///
+    /// Guaranteed frames must never be dropped on the floor: the bounded
+    /// per-peer queue used to `try_send` and silently lose the frame when a
+    /// burst filled it (N-03 — the game sees that as a stalled unit or a
+    /// desync). Reliable frames now wait for room, capped so one wedged peer
+    /// cannot stall a whole broadcast, and every drop is logged.
     async fn emit_payload(conn: &iroh::endpoint::Connection, tx: &mpsc::Sender<Vec<u8>>,
                           payload: &[u8], unreliable: bool) {
         if unreliable {
@@ -821,7 +865,7 @@ impl App {
                 }
             }
         }
-        let _ = tx.try_send(encode_frame(F_DATA, payload));
+        queue_reliable(tx, encode_frame(F_DATA, payload)).await;
     }
 
     async fn broadcast_data(self: &Arc<Self>, payload: &[u8], except: Option<u32>, unreliable: bool) {
@@ -849,7 +893,7 @@ impl App {
                 .map(|(_, p)| p.tx.clone()).collect()
         };
         let msg = encode_frame(F_CHAT, frame);
-        for tx in queue { let _ = tx.try_send(msg.clone()); }
+        for tx in queue { queue_reliable(&tx, msg.clone()).await; }
     }
 
     async fn rebuild_peers(&self) {
@@ -1011,26 +1055,17 @@ impl App {
     // Lobby chat
     // -----------------------------------------------------------------------
     /// Append one chat line to the local transcript (capped), newest last.
-    /// Muted senders are dropped. Unread only counts while the session screen
-    /// is not on screen, so a visible chat never shows a stale badge.
+    /// A muted sender's line is still appended (the GUI shows it italicised,
+    /// per the v1.1.0 release notes), it just never raises the unread badge.
+    /// Unread only counts while the session screen is not on screen, so a
+    /// visible chat never shows a stale badge.
     fn push_chat(&self, from: u32, name: &str, text: &str) -> bool {
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         if let Ok(mut s) = self.state.lock() {
-            if s.chat_muted.contains(&from) {
-                return false;
-            }
-            s.chat.push(ChatLine { from, name: name.to_string(), text: text.to_string(), ts_ms });
-            if s.chat.len() > CHAT_MAX {
-                let drop = s.chat.len() - CHAT_MAX;
-                s.chat.drain(0..drop);
-            }
-            if !s.chat_viewing && s.chat_unread < 999 {
-                s.chat_unread += 1;
-            }
-            return true;
+            return apply_chat(&mut s, from, name, text, ts_ms);
         }
         false
     }
@@ -1073,7 +1108,7 @@ impl App {
         if self.is_hosting() {
             self.broadcast(F_CHAT, &frame, None).await;
         } else if let Some(h) = self.client.lock().await.as_ref() {
-            let _ = h.tx.try_send(encode_frame(F_CHAT, &frame));
+            queue_reliable(&h.tx, encode_frame(F_CHAT, &frame)).await;
         }
         // Mirror to the game-side DLL log so chat is visible from dplayx.log too.
         self.send_dll(scdp::chat(1 + my_idx, &me, &text)).await;
@@ -1301,7 +1336,7 @@ impl App {
             self.broadcast(F_PEER_JOIN, &peer_join_payload(0, name), None).await;
             self.rebuild_peers().await;
         } else if let Some(h) = self.client.lock().await.as_ref() {
-            let _ = h.tx.try_send(encode_frame(F_PEER_JOIN, &peer_join_payload(h.index, name)));
+            queue_reliable(&h.tx, encode_frame(F_PEER_JOIN, &peer_join_payload(h.index, name))).await;
         }
     }
 
@@ -1452,6 +1487,23 @@ async fn writer_loop(mut send: iroh::endpoint::SendStream, mut rx: mpsc::Receive
     let _ = conn.close(0u32.into(), b"leave");
 }
 
+/// Queue a guaranteed frame, waiting for room instead of dropping it.
+///
+/// The per-peer queue is bounded (`PEER_QUEUE`), so `try_send` silently threw
+/// away gameplay data whenever a burst outran the writer (N-03). This waits up
+/// to `RELIABLE_ENQUEUE_TIMEOUT`; past that the peer is considered wedged, the
+/// frame is dropped deliberately and the reason is logged rather than hidden.
+async fn queue_reliable(tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>) {
+    match tokio::time::timeout(RELIABLE_ENQUEUE_TIMEOUT, tx.send(frame)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => { /* peer gone: its task tears the connection down */ }
+        Err(_) => {
+            let p = log_path();
+            log_line(&p, "drop guaranteed frame: peer send queue full for 2s");
+        }
+    }
+}
+
 fn encode_frame(kind: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(6 + payload.len());
     out.extend_from_slice(&kind.to_le_bytes());
@@ -1561,11 +1613,16 @@ fn chat_payload(index: u32, name: &str, text: &str) -> Vec<u8> {
 }
 
 /// Parse an F_CHAT payload back into (sender index, name, text).
+///
+/// The text is NOT run through `sanitize_name`: that caps at 31 chars and
+/// rewrites an empty string to "Player", which silently truncated every chat
+/// message longer than 31 characters (the 500-char cap is enforced on send).
+/// Only the name is sanitised.
 fn parse_chat(payload: &[u8]) -> Option<(u32, String, String)> {
     let mut rd = scdp::Rd::new(payload);
     let index = rd.u32()?;
     let name = sanitize_name(&rd.str16()?);
-    let text = sanitize_name(&rd.str16()?);
+    let text = rd.str16()?;
     Some((index, name, text))
 }
 
@@ -1811,6 +1868,94 @@ mod tests {
             assert!(l.contains("] worker "), "malformed line: {l:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── chat path ──────────────────────────────────────────────────────────
+
+    fn chat_state() -> AppState { AppState::new("test".into(), "test.log".into()) }
+
+    #[test]
+    fn chat_text_survives_the_peer_roundtrip_in_full() {
+        // A 200-char message must arrive intact. parse_chat used to run the
+        // text through sanitize_name(), which caps at 31 chars and rewrites an
+        // empty line to "Player".
+        let text = "x".repeat(200);
+        let payload = chat_payload(1, "Bob", &text);
+        let (_, _, got) = parse_chat(&payload).expect("parses");
+        assert_eq!(got.chars().count(), 200, "chat text was truncated to {:?}", got);
+    }
+
+    #[test]
+    fn empty_chat_text_is_not_rewritten_to_player() {
+        let payload = chat_payload(0, "Host", "");
+        let (_, name, got) = parse_chat(&payload).expect("parses");
+        assert_eq!(name, "Host");
+        assert_eq!(got, "", "an empty chat line must stay empty, not become 'Player'");
+    }
+
+    #[test]
+    fn chat_names_are_still_sanitised() {
+        let payload = chat_payload(1, "  bad\u{0}name  ", "hi");
+        let (_, name, _) = parse_chat(&payload).expect("parses");
+        assert_eq!(name, "badname");
+    }
+
+    #[test]
+    fn muted_sender_line_is_kept_but_not_counted_unread() {
+        // Documented behaviour (RELEASE.md v1.1.0): a muted sender's line is
+        // still shown, italicised. push_chat used to drop it outright, which
+        // also made the GUI's italics branch dead code.
+        let mut s = chat_state();
+        s.chat_muted.push(2);
+        let kept = apply_chat(&mut s, 2, "Bob", "spam", 1);
+        assert!(kept, "muted line must still be appended");
+        assert_eq!(s.chat.len(), 1);
+        assert_eq!(s.chat_unread, 0, "a muted line must not raise the badge");
+
+        let kept = apply_chat(&mut s, 1, "Ann", "hi", 2);
+        assert!(kept);
+        assert_eq!(s.chat.len(), 2);
+        assert_eq!(s.chat_unread, 1);
+    }
+
+    #[test]
+    fn chat_while_viewing_does_not_raise_the_badge() {
+        let mut s = chat_state();
+        s.chat_viewing = true;
+        apply_chat(&mut s, 1, "Ann", "hi", 1);
+        assert_eq!(s.chat_unread, 0);
+        assert_eq!(s.chat.len(), 1);
+    }
+
+    #[test]
+    fn unread_badge_saturates() {
+        let mut s = chat_state();
+        s.chat_unread = 999;
+        apply_chat(&mut s, 1, "Ann", "hi", 1);
+        assert_eq!(s.chat_unread, 999, "badge must not overflow into a huge number");
+    }
+
+    #[test]
+    fn transcript_is_capped_at_chat_max() {
+        let mut s = chat_state();
+        for i in 0..(CHAT_MAX + 25) {
+            apply_chat(&mut s, 1, "Ann", "m", i as u64);
+        }
+        assert_eq!(s.chat.len(), CHAT_MAX);
+        assert_eq!(s.chat.last().map(|l| l.ts_ms), Some((CHAT_MAX + 24) as u64));
+        assert_eq!(s.chat[0].ts_ms, 25, "oldest lines are the ones dropped");
+    }
+
+    #[test]
+    fn host_relays_the_registered_name_not_the_claimed_one() {
+        // N-04 for chat: the payload's name field is attacker-controlled, so
+        // the host must stamp its own roster name.
+        assert_eq!(resolve_chat_sender(Some("Real"), "Victim"), "Real");
+        // Before the roster knows the index, fall back to the claimed name.
+        assert_eq!(resolve_chat_sender(None, "Bob"), "Bob");
+        // Never leak an empty sender.
+        assert_eq!(resolve_chat_sender(None, "   "), "Player");
+        assert_eq!(resolve_chat_sender(Some("   "), "Bob"), "Bob");
     }
 }
 

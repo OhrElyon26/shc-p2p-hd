@@ -14,6 +14,9 @@ dist/gui.out
 dist/gui.err
 dist/probe.py
 
+# MSVC intermediates (build.ps1 keeps these out of dist/ on purpose)
+/buildobj/
+
 # Local identity / secrets
 *.key
 identity.key

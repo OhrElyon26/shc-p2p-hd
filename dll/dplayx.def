@@ -6,7 +6,10 @@ EXPORTS
     DirectPlayEnumerate   @4
     DirectPlayLobbyCreateA @5
     DirectPlayLobbyCreateW @6
-    DllGetClassObject     @7 PRIVATE
-    DllCanUnloadNow       @8 PRIVATE
-    DllRegisterServer     @9 PRIVATE
-    DllUnregisterServer   @10 PRIVATE
+    ; The COM entry points are resolved by name via GetProcAddress, so they
+    ; carry no ordinal (assigning one just earns LNK4222). DirectPlayCreate @1
+    ; above must keep its ordinal - that is how the game imports it.
+    DllGetClassObject     PRIVATE
+    DllCanUnloadNow       PRIVATE
+    DllRegisterServer     PRIVATE
+    DllUnregisterServer   PRIVATE

@@ -82,7 +82,7 @@ Both roll at 5 MB. Attach both when reporting a problem. Common cases:
 - Unsigned binaries; verify with `SHA256SUMS.txt`.
 - Windows 7 SP1 is not guaranteed: the sidecar is built with a toolchain whose
   minimum is Windows 10. It may start on patched Win7 systems, but a guaranteed
-  Win7 build needs an older Rust/iroh toolchain (see `PROJECT.md` A-13).
+  Win7 build needs an older Rust/iroh toolchain.
 
 ## Building from source
 
@@ -90,7 +90,7 @@ Requirements: Visual Studio 2022 Build Tools (C++ x86), Rust 1.91+ with the
 `i686-pc-windows-msvc` and `x86_64-pc-windows-msvc` targets.
 
 ```powershell
-.\build.ps1 -Test        # DLL + harness + both sidecars, then run the COM contract checks (28 offline / 34 online)
+.\build.ps1 -Test        # DLL + harness + both sidecars, then run the offline checks (37 COM contract + 7 wire codec)
 .\release.ps1            # dist/ + SHA256SUMS.txt
 ```
 
